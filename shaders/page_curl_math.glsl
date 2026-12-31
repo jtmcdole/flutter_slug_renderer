@@ -54,6 +54,80 @@ CurlSample deformPagePoint(vec2 pagePos, float curlActive) {
   return outSample;
 }
 
+struct CurlJacobian {
+  CurlSample sample3d;
+  vec2 pxPerPage; // (|dPix/dPageX|, |dPix/dPageY|)
+};
+
+// Evaluates 3D cylinder deformation once along with the closed-form local
+// screen-pixel Jacobian, replacing 4x finite-difference vertex evaluations.
+CurlJacobian evalCurlWithJacobian(vec2 pagePos, float curlActive) {
+  vec2 curlOrigin = u_frame.u_curlGeom.xy;
+  vec2 curlDir = u_frame.u_curlGeom.zw;
+  float R = max(u_frame.u_curlParams.x, 1.0);
+  float s = dot(pagePos - curlOrigin, curlDir);
+
+  vec2 viewportSize = max(u_frame.u_viewportAndZoom.xy, vec2(1.0));
+  vec2 fbSize = max(u_frame.u_camAndFb.zw, vec2(1.0));
+  float zoom = u_frame.u_viewportAndZoom.z;
+
+  CurlJacobian outJac;
+  outJac.sample3d.s = s;
+
+  // Fast path for planar sheets (Layer 1 background or uncurled Layer 2):
+  // pos3.z == 0, w == 1, zero trig calls.
+  if (curlActive < 0.5) {
+    outJac.sample3d.pos3 = vec3(pagePos, 0.0);
+    outJac.sample3d.normal = vec3(0.0, 0.0, 1.0);
+    outJac.pxPerPage = zoom * (fbSize / viewportSize);
+    return outJac;
+  }
+
+  vec3 dPosX;
+  vec3 dPosY;
+  float piR = PI * R;
+
+  if (s <= 0.0) {
+    outJac.sample3d.pos3 = vec3(pagePos, 0.0);
+    outJac.sample3d.normal = vec3(0.0, 0.0, 1.0);
+    dPosX = vec3(1.0, 0.0, 0.0);
+    dPosY = vec3(0.0, 1.0, 0.0);
+  } else if (s < piR) {
+    float theta = s / R;
+    float sinT = sin(theta);
+    float cosT = cos(theta);
+    vec2 xy = pagePos + (R * sinT - s) * curlDir;
+    float z = R * (1.0 - cosT);
+    outJac.sample3d.pos3 = vec3(xy, z);
+    outJac.sample3d.normal = vec3(-sinT * curlDir, cosT);
+    float cMinus1 = cosT - 1.0;
+    dPosX = vec3(vec2(1.0, 0.0) + (cMinus1 * curlDir.x) * curlDir, sinT * curlDir.x);
+    dPosY = vec3(vec2(0.0, 1.0) + (cMinus1 * curlDir.y) * curlDir, sinT * curlDir.y);
+  } else {
+    vec2 xy = pagePos - (2.0 * s - piR) * curlDir;
+    outJac.sample3d.pos3 = vec3(xy, 2.0 * R);
+    outJac.sample3d.normal = vec3(0.0, 0.0, -1.0);
+    dPosX = vec3(vec2(1.0, 0.0) - (2.0 * curlDir.x) * curlDir, 0.0);
+    dPosY = vec3(vec2(0.0, 1.0) - (2.0 * curlDir.y) * curlDir, 0.0);
+  }
+
+  float camDist = max(u_frame.u_viewportAndZoom.w, 200.0);
+  vec2 relXY = u_frame.u_pageRect.xy + outJac.sample3d.pos3.xy - u_frame.u_camAndFb.xy;
+  float rawW = (camDist - outJac.sample3d.pos3.z) / camDist;
+  float w = max(rawW, 0.15);
+  float invW = 1.0 / w;
+  float zPerspFactor = (rawW > 0.15) ? (invW / camDist) : 0.0;
+
+  vec2 scaleXY = vec2(
+    (zoom * fbSize.x * invW) / viewportSize.x,
+    -(zoom * fbSize.y * invW) / viewportSize.y
+  );
+  vec2 dPixX = scaleXY * (dPosX.xy + relXY * (dPosX.z * zPerspFactor));
+  vec2 dPixY = scaleXY * (dPosY.xy + relXY * (dPosY.z * zPerspFactor));
+  outJac.pxPerPage = vec2(length(dPixX), length(dPixY));
+  return outJac;
+}
+
 // Projects a 3D page-space point into clip space with perspective foreshortening
 // and Crispness Inspector zoom centered around u_camCenter.
 vec4 projectPagePos3(vec3 pos3) {

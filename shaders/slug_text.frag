@@ -6,8 +6,8 @@ uniform sampler2D u_curveTex;
 uniform sampler2D u_bandTex;
 
 in vec2 v_emCoord;
-in vec4 v_bandTransform;
-in vec4 v_bandMeta;
+flat in vec4 v_bandTransform;
+flat in vec4 v_bandMeta;
 in float v_curlS;
 in vec3 v_normal;
 in vec2 v_pagePos;
@@ -193,20 +193,24 @@ void main() {
   }
 
   float cov = calcCoverage(xcov, ycov, xwgt, ywgt);
+  vec4 ink = u_frame.u_inkColor;
+
+  // Skip optical boost and lighting/shadow ALU on transparent exterior pixels
+  // (~65% of glyph bounding-box area). Premultiplied vec4(0.0) is a blend no-op.
+  if (cov <= 0.001 || ink.a <= 0.001) {
+    frag_color = vec4(0.0);
+    return;
+  }
 
   // Optional subtle optical stem boost for crisp dark-on-light serif printing.
   if (u_frame.u_paperColor.w > 0.5) {
     cov = mix(cov, sqrt(cov), 0.22);
   }
 
-  vec4 ink = u_frame.u_inkColor;
   float light = computePaperLighting(v_pagePos, v_normal, layerMode);
   vec3 litInk = ink.rgb * mix(0.65, 1.0, light);
 
   float alpha = ink.a * cov;
-  if (alpha <= 0.001) {
-    discard;
-  }
 
   // Premultiplied alpha output for Flutter ui.Image compositing.
   frag_color = vec4(litInk * alpha, alpha);
