@@ -2,6 +2,8 @@ import 'dart:math' as math;
 
 import 'package:flutter/scheduler.dart';
 
+import 'gpu_timeline.dart';
+
 /// Immutable summary of cold-start bake and per-page pipeline timings.
 final class ColdPipelineStats {
   const ColdPipelineStats({
@@ -50,6 +52,9 @@ final class BenchmarkResult {
     required this.totalP95Ms,
     required this.totalP99Ms,
     required this.pagesSwept,
+    this.gpuP50Ms = 0.0,
+    this.gpuP95Ms = 0.0,
+    this.gpuP99Ms = 0.0,
   });
 
   final int totalFrames;
@@ -65,20 +70,26 @@ final class BenchmarkResult {
   final double totalP95Ms;
   final double totalP99Ms;
   final int pagesSwept;
+  final double gpuP50Ms;
+  final double gpuP95Ms;
+  final double gpuP99Ms;
 }
 
 /// Automated 600-frame multi-page curl benchmark harness capturing real
-/// `SchedulerBinding.instance.addTimingsCallback` build & raster latencies.
+/// `SchedulerBinding.instance.addTimingsCallback` build & raster latencies
+/// alongside optional GPU command-buffer completion timings.
 final class BenchmarkHarness {
   BenchmarkHarness({
     this.totalFrames = 600,
     this.pagesToSweep = 4,
+    this.gpuTracker,
     required this.onStep,
     required this.onComplete,
   });
 
   final int totalFrames;
   final int pagesToSweep;
+  final GpuCompletionTracker? gpuTracker;
 
   /// Invoked every frame with `(pageOffset, curlProgress, angleDeg, frameIndex)`.
   final void Function(
@@ -111,6 +122,9 @@ final class BenchmarkHarness {
     _buildMs.clear();
     _rasterMs.clear();
     _totalMs.clear();
+    gpuTracker
+      ?..reset()
+      ..startSession();
     _wallClock
       ..reset()
       ..start();
@@ -126,6 +140,7 @@ final class BenchmarkHarness {
     _ticker?.dispose();
     _ticker = null;
     SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
+    gpuTracker?.stopSession();
     _wallClock.stop();
   }
 
@@ -137,15 +152,17 @@ final class BenchmarkHarness {
       return;
     }
 
-    final framesPerTurn = totalFrames / pagesToSweep;
-    final turnIdx = (_frameIndex ~/ framesPerTurn).clamp(0, pagesToSweep - 1);
-    final localT = (_frameIndex - turnIdx * framesPerTurn) / framesPerTurn;
-    // Smooth ease-in-out sweep across [0.02..0.98] so every frame exercises active curl.
-    final smoothT = 0.5 - 0.5 * math.cos(math.pi * localT.clamp(0.0, 1.0));
-    final angleDeg = 14.0 * math.sin(2.0 * math.pi * localT + turnIdx * 0.9);
+    GpuTimeline.run('gpu_text.benchmarkTick', () {
+      final framesPerTurn = totalFrames / pagesToSweep;
+      final turnIdx = (_frameIndex ~/ framesPerTurn).clamp(0, pagesToSweep - 1);
+      final localT = (_frameIndex - turnIdx * framesPerTurn) / framesPerTurn;
+      // Smooth ease-in-out sweep across [0..1] so every frame exercises active curl.
+      final smoothT = 0.5 - 0.5 * math.cos(math.pi * localT.clamp(0.0, 1.0));
+      final angleDeg = 14.0 * math.sin(2.0 * math.pi * localT + turnIdx * 0.9);
 
-    onStep(turnIdx, smoothT, angleDeg, _frameIndex);
-    _frameIndex++;
+      onStep(turnIdx, smoothT, angleDeg, _frameIndex);
+      _frameIndex++;
+    });
   }
 
   void _onFrameTimings(List<FrameTiming> timings) {
@@ -163,10 +180,13 @@ final class BenchmarkHarness {
     _ticker?.dispose();
     _ticker = null;
     SchedulerBinding.instance.removeTimingsCallback(_onFrameTimings);
+    gpuTracker?.stopSession();
     _wallClock.stop();
 
     final elapsedMs = math.max(1.0, _wallClock.elapsedMicroseconds / 1000.0);
     final effectiveFps = (_frameIndex * 1000.0) / elapsedMs;
+    final (gpuP50, gpuP95, gpuP99) =
+        gpuTracker?.percentiles() ?? (0.0, 0.0, 0.0);
 
     final result = BenchmarkResult(
       totalFrames: _frameIndex,
@@ -182,6 +202,9 @@ final class BenchmarkHarness {
       totalP95Ms: _percentile(_totalMs, 0.95),
       totalP99Ms: _percentile(_totalMs, 0.99),
       pagesSwept: pagesToSweep,
+      gpuP50Ms: gpuP50,
+      gpuP95Ms: gpuP95,
+      gpuP99Ms: gpuP99,
     );
     onComplete(result);
   }
