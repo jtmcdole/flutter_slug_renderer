@@ -85,4 +85,88 @@ void main() {
       expect(versoMesh.vertices[base + 7], equals(-1.0)); // mirrorSign
     }
   });
+
+  test('buildPageMesh emits 1x1 flat quads with 60% fewer vertices and 75% fewer triangles', () {
+    final engine = HbFontEngine.fromFile(fontPath);
+    addTearDown(engine.dispose);
+
+    final doc = GutenbergLoader.loadFromFile(corpusPath);
+    const config = PageLayoutConfig();
+    final book = PageLayouter.paginate(
+      doc,
+      engine,
+      config: config,
+      maxPages: 2,
+    );
+    final atlas = SlugBaker().bake(engine, book.uniqueGlyphIds);
+    final page0 = book.pages.first;
+
+    final stripMesh = PageLayouter.buildPageMesh(
+      page0,
+      atlas,
+      pageWidth: config.pageWidth,
+    );
+    final flatMesh = PageLayouter.buildPageMesh(
+      page0,
+      atlas,
+      pageWidth: config.pageWidth,
+      horizontalSubdivisions: PageGlyphMesh.flatSubdivisions,
+    );
+
+    expect(flatMesh.glyphCount, equals(stripMesh.glyphCount));
+    expect(flatMesh.vertexCount, equals(flatMesh.glyphCount * 4));
+    expect(flatMesh.indexCount, equals(flatMesh.glyphCount * 6));
+    expect(flatMesh.vertexCount * 10, equals(stripMesh.vertexCount * 4));
+    expect(flatMesh.indexCount * 4, equals(stripMesh.indexCount));
+
+    // Check outward dilation directions on the 4 corners of each flat glyph quad.
+    for (var g = 0; g < 10 && g < flatMesh.glyphCount; g++) {
+      final vBase = g * 4;
+      // Top-left (0), Top-right (1), Bottom-left (2), Bottom-right (3)
+      expect(flatMesh.vertices[(vBase + 0) * 16 + 4], equals(-1.0));
+      expect(flatMesh.vertices[(vBase + 0) * 16 + 5], equals(1.0));
+      expect(flatMesh.vertices[(vBase + 1) * 16 + 4], equals(1.0));
+      expect(flatMesh.vertices[(vBase + 1) * 16 + 5], equals(1.0));
+      expect(flatMesh.vertices[(vBase + 2) * 16 + 4], equals(-1.0));
+      expect(flatMesh.vertices[(vBase + 2) * 16 + 5], equals(-1.0));
+      expect(flatMesh.vertices[(vBase + 3) * 16 + 4], equals(1.0));
+      expect(flatMesh.vertices[(vBase + 3) * 16 + 5], equals(-1.0));
+
+      // Verify 2 triangles reference vertices inside [vBase, vBase + 3].
+      final iBase = g * 6;
+      expect(
+        flatMesh.indices.sublist(iBase, iBase + 6),
+        equals([vBase, vBase + 2, vBase + 1, vBase + 1, vBase + 2, vBase + 3]),
+      );
+    }
+
+    // Check horizontal mirroring parity for flat quads as well.
+    final flatMirrored = PageLayouter.buildPageMesh(
+      page0,
+      atlas,
+      pageWidth: config.pageWidth,
+      mirrorHorizontally: true,
+      horizontalSubdivisions: PageGlyphMesh.flatSubdivisions,
+    );
+    expect(flatMirrored.vertexCount, equals(flatMesh.vertexCount));
+    for (var v = 0; v < 16 && v < flatMesh.vertexCount; v++) {
+      final base = v * PageGlyphMesh.floatsPerVertex;
+      expect(
+        flatMirrored.vertices[base + 0],
+        closeTo(config.pageWidth - flatMesh.vertices[base + 0], 1e-4),
+      );
+      expect(flatMirrored.vertices[base + 7], equals(-1.0));
+    }
+
+    // Reject invalid horizontalSubdivisions < 1.
+    expect(
+      () => PageLayouter.buildPageMesh(
+        page0,
+        atlas,
+        pageWidth: config.pageWidth,
+        horizontalSubdivisions: 0,
+      ),
+      throwsArgumentError,
+    );
+  });
 }

@@ -94,10 +94,10 @@ final class PaginatedBook {
 
 /// Packed GPU vertex & index buffers for a single page's Slug glyphs.
 ///
-/// Each visible glyph is emitted as a `4x1` horizontal quad strip:
-/// - 10 vertices (5 top, 5 bottom)
-/// - 24 indices (8 triangles)
-/// - 16 float32 attributes (64 bytes) per vertex
+/// Each visible glyph is emitted as a `cols x 1` horizontal quad strip sharing
+/// the same 16-float (64-byte) vertex layout:
+/// - Flat mode (`cols = 1`): 4 vertices, 6 indices (2 triangles) per glyph.
+/// - Curled mode (`cols = 4`): 10 vertices, 24 indices (8 triangles) per glyph.
 final class PageGlyphMesh {
   const PageGlyphMesh({
     required this.vertices,
@@ -109,9 +109,13 @@ final class PageGlyphMesh {
 
   static const int floatsPerVertex = 16;
   static const int bytesPerVertex = floatsPerVertex * 4;
+  static const int flatSubdivisions = 1;
   static const int stripSubdivisions = 4;
   static const int verticesPerGlyph = (stripSubdivisions + 1) * 2; // 10
   static const int indicesPerGlyph = stripSubdivisions * 6; // 24
+
+  static int verticesForSubdivisions(int cols) => (cols + 1) * 2;
+  static int indicesForSubdivisions(int cols) => cols * 6;
 
   final Float32List vertices;
   final Uint32List indices;
@@ -451,16 +455,26 @@ final class PageLayouter {
 
   /// Builds packed GPU vertex and index buffers for [page] using [atlas].
   ///
-  /// Every non-empty glyph emits a `4x1` horizontal quad strip (10 vertices,
-  /// 24 indices) so glyph geometry bends smoothly across tight 3D curl radii.
-  /// Set [mirrorHorizontally] to `true` for Layer 3 verso book pages so text
-  /// un-mirrors cleanly left-to-right on the overturned leaf.
+  /// Every non-empty glyph emits a `[horizontalSubdivisions]x1` quad strip
+  /// (`4x1` by default for smooth 3D cylindrical curl deformation; pass
+  /// [PageGlyphMesh.flatSubdivisions] = `1` for planar pages to save 60%
+  /// vertices and 75% triangles). Set [mirrorHorizontally] to `true` for
+  /// Layer 3 verso book pages so text un-mirrors cleanly on the overturned leaf.
   static PageGlyphMesh buildPageMesh(
     LayoutPage page,
     SlugAtlas atlas, {
     required double pageWidth,
     bool mirrorHorizontally = false,
+    int horizontalSubdivisions = PageGlyphMesh.stripSubdivisions,
   }) {
+    if (horizontalSubdivisions < 1) {
+      throw ArgumentError.value(
+        horizontalSubdivisions,
+        'horizontalSubdivisions',
+        'Must be at least 1.',
+      );
+    }
+
     // Count visible (non-whitespace / non-empty outline) glyphs first.
     var visibleCount = 0;
     for (final g in page.glyphs) {
@@ -480,14 +494,16 @@ final class PageLayouter {
       );
     }
 
-    final vertexCount = visibleCount * PageGlyphMesh.verticesPerGlyph;
-    final indexCount = visibleCount * PageGlyphMesh.indicesPerGlyph;
+    final cols = horizontalSubdivisions;
+    final vertsPerGlyph = PageGlyphMesh.verticesForSubdivisions(cols);
+    final indicesPerGlyph = PageGlyphMesh.indicesForSubdivisions(cols);
+    final vertexCount = visibleCount * vertsPerGlyph;
+    final indexCount = visibleCount * indicesPerGlyph;
     final vertices = Float32List(vertexCount * PageGlyphMesh.floatsPerVertex);
     final indices = Uint32List(indexCount);
 
     final mirrorSign = mirrorHorizontally ? -1.0 : 1.0;
-    const cols = PageGlyphMesh.stripSubdivisions; // 4
-    const invCols = 1.0 / cols;
+    final invCols = 1.0 / cols;
 
     var vFloatOffset = 0;
     var iOffset = 0;
@@ -582,7 +598,7 @@ final class PageLayouter {
         indices[iOffset++] = b1;
       }
 
-      baseVertex += PageGlyphMesh.verticesPerGlyph;
+      baseVertex += vertsPerGlyph;
     }
 
     return PageGlyphMesh(
