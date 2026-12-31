@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:material_ui/material_ui.dart';
 
 import 'src/benchmark/benchmark_harness.dart';
+import 'src/benchmark/gpu_timeline.dart';
 import 'src/corpus/gutenberg_loader.dart';
 import 'src/font/hb_font_engine.dart';
 import 'src/gpu/page_curl_renderer.dart';
@@ -48,6 +50,7 @@ final class BookReaderScreen extends StatefulWidget {
 final class _BookReaderScreenState extends State<BookReaderScreen>
     with TickerProviderStateMixin {
   static const String _fontAssetPath = 'assets/fonts/EBGaramond.ttf';
+  static const int _hudSweepThrottleStride = 30;
 
   HbFontEngine? _fontEngine;
   PageCurlRenderer? _renderer;
@@ -55,6 +58,23 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   ColdPipelineStats? _coldStats;
   BenchmarkResult? _benchmarkResult;
   BenchmarkHarness? _benchmarkHarness;
+
+  final ValueNotifier<PageCurlParams> _curlNotifier = ValueNotifier(
+    const PageCurlParams(
+      frontPageIndex: 0,
+      backPageIndex: 1,
+      versoPageIndex: 1,
+      progress: 0.28,
+      angleDeg: 12.0,
+      baseRadius: 58.0,
+    ),
+  );
+  final ValueNotifier<int> _benchmarkStepNotifier = ValueNotifier<int>(0);
+  final ValueNotifier<(int, int)> _fbSizeNotifier = ValueNotifier<(int, int)>((
+    0,
+    0,
+  ));
+  final GpuCompletionTracker _gpuTracker = GpuCompletionTracker();
 
   String? _initError;
   bool _loading = true;
@@ -74,13 +94,15 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   // Turn-direction state when pulling backward from the left margin.
   bool _pullingPreviousPage = false;
 
+  // Last known viewport geometry for pre-sweep swapchain warm-up.
+  Size _lastViewportSize = const Size(1280, 720);
+  double _lastDevicePixelRatio = 1.0;
+
   // Spring settle controller for drag release.
   late final AnimationController _settleController;
   double _settleStart = 0.0;
   double _settleTarget = 0.0;
   bool _settleCompletesTurn = false;
-
-  int _benchmarkFrameProgress = 0;
 
   @override
   void initState() {
@@ -94,6 +116,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   void dispose() {
     _benchmarkHarness?.cancel();
     _settleController.dispose();
+    _curlNotifier.dispose();
+    _benchmarkStepNotifier.dispose();
+    _fbSizeNotifier.dispose();
     _fontEngine?.dispose();
     super.dispose();
   }
@@ -115,35 +140,39 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
         fontBytesData.lengthInBytes,
       );
 
-      BookDocument doc;
-      if (loadLive) {
-        doc = await GutenbergLoader.loadLiveOrCached();
-      } else {
-        doc = await GutenbergLoader.loadBundledAsset();
-      }
+      final doc = loadLive
+          ? await GutenbergLoader.loadLiveOrCached()
+          : await GutenbergLoader.loadBundledAsset();
 
-      final coldSw = Stopwatch()..start();
-      final engine = HbFontEngine.fromBytes(fontBytes);
-
-      const layoutConfig = PageLayoutConfig();
-      final book = PageLayouter.paginate(
-        doc,
-        engine,
-        config: layoutConfig,
-        maxPages: 32,
+      final engine = GpuTimeline.run(
+        'gpu_text.loadFont',
+        () => HbFontEngine.fromBytes(fontBytes),
       );
 
-      // Bake all glyphs used across the paginated book into the Slug GPU atlas.
+      const layoutConfig = PageLayoutConfig();
+      final book = GpuTimeline.run(
+        'gpu_text.paginate',
+        () => PageLayouter.paginate(
+          doc,
+          engine,
+          config: layoutConfig,
+          maxPages: 32,
+        ),
+      );
+
       final bakeSw = Stopwatch()..start();
-      final atlas = SlugBaker(bandCount: kSlugBandCount)
-          .bake(engine, book.uniqueGlyphIds);
+      final atlas = GpuTimeline.run(
+        'gpu_text.bakeSlugAtlas',
+        () =>
+            SlugBaker(bandCount: kSlugBandCount)
+                .bake(engine, book.uniqueGlyphIds),
+      );
       bakeSw.stop();
-      coldSw.stop();
 
       final renderer = await PageCurlRenderer.create(atlas: atlas, book: book);
 
-      // Pre-build the first 6 pages so multi-page curl benchmark runs without
-      // mid-sweep mesh compilation stalls, and record average per-page build ms.
+      // Pre-build the first 6 pages so multi-page curl sweeps avoid mid-sweep
+      // mesh build stalls, and record average per-page build time.
       final prebuildCount = math.min(6, book.pages.length);
       final prebuildMs = renderer.prebuildPages(
         List<int>.generate(prebuildCount, (i) => i),
@@ -152,17 +181,24 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           ? prebuildMs / prebuildCount
           : 0.0;
 
+      // Pre-link GLES/Impeller shader pipelines while the loading indicator is
+      // still active so the first interactive PAINT frame renders without stall.
+      renderer.warmUp(swapchainFrames: 2);
+
       final prevEngine = _fontEngine;
       if (!mounted) {
         engine.dispose();
         return;
       }
 
+      _fontEngine = engine;
+      _document = doc;
+      _renderer = renderer;
+      _currentPage = 0;
+      _pullingPreviousPage = false;
+      _curlNotifier.value = _buildCurlParamsFor(renderer);
+
       setState(() {
-        _fontEngine = engine;
-        _document = doc;
-        _renderer = renderer;
-        _currentPage = 0;
         _coldStats = ColdPipelineStats(
           fontAndAtlasBakeMs: bakeSw.elapsedMicroseconds / 1000.0,
           pageLayoutMs: book.layoutDurationMs,
@@ -191,28 +227,46 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     }
   }
 
+  void _pushCurlParams() {
+    final renderer = _renderer;
+    if (renderer == null) return;
+    _curlNotifier.value = _buildCurlParamsFor(renderer);
+  }
+
+  void _onFramebufferResized(int physW, int physH) {
+    final next = (physW, physH);
+    if (_fbSizeNotifier.value == next) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _fbSizeNotifier.value != next) {
+        _fbSizeNotifier.value = next;
+      }
+    });
+  }
+
   void _onSettleTick() {
     if (!mounted) return;
     final val = _settleController.value.clamp(0.0, 1.0);
-    setState(() {
-      _curlProgress = val;
-    });
+    _curlProgress = val;
+    _pushCurlParams();
 
     if ((val - _settleTarget).abs() < 0.004 &&
         _settleController.velocity.abs() < 0.05) {
       _settleController.stop();
-      setState(() {
-        if (_settleCompletesTurn) {
-          final pageCount = _renderer?.book.pages.length ?? 1;
-          if (_pullingPreviousPage) {
-            _currentPage = math.max(0, _currentPage - 1);
-          } else if (_currentPage + 1 < pageCount) {
-            _currentPage++;
-          }
+      final prevPage = _currentPage;
+      if (_settleCompletesTurn) {
+        final pageCount = _renderer?.book.pages.length ?? 1;
+        if (_pullingPreviousPage) {
+          _currentPage = math.max(0, _currentPage - 1);
+        } else if (_currentPage + 1 < pageCount) {
+          _currentPage++;
         }
-        _pullingPreviousPage = false;
-        _curlProgress = 0.0;
-      });
+      }
+      _pullingPreviousPage = false;
+      _curlProgress = 0.0;
+      _pushCurlParams();
+      if (_currentPage != prevPage) {
+        setState(() {});
+      }
     }
   }
 
@@ -243,16 +297,12 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     }
 
     final local = details.localPosition;
-    // Left-edge drag pulls back the previous page if available.
     if (local.dx < viewportSize.width * 0.22 && _currentPage > 0) {
-      setState(() {
-        _pullingPreviousPage = true;
-        _curlProgress = 0.96;
-      });
+      _pullingPreviousPage = true;
+      _curlProgress = 0.96;
+      _pushCurlParams();
     } else {
-      setState(() {
-        _pullingPreviousPage = false;
-      });
+      _pullingPreviousPage = false;
     }
   }
 
@@ -260,9 +310,8 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     if (_benchmarkHarness?.isRunning ?? false) return;
 
     if (_zoom > 1.05 && _panLensMode) {
-      setState(() {
-        _zoomPan -= details.delta / _zoom;
-      });
+      _zoomPan -= details.delta / _zoom;
+      _pushCurlParams();
       return;
     }
 
@@ -276,19 +325,16 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       1.0,
     );
 
-    // Map pointer X across the page into curl progress [0..1] and vertical
-    // grab offset into fold angle [-25..+25 deg].
     final dragDeltaProgress =
         -details.delta.dx / math.max(viewportSize.width * 0.62, 160.0);
     final nextProgress = (_curlProgress + dragDeltaProgress).clamp(0.0, 1.0);
     final targetAngle = ((normY - 0.5) * 44.0).clamp(-25.0, 25.0);
 
-    setState(() {
-      _curlProgress = _pullingPreviousPage
-          ? (1.0 - normX * 1.15).clamp(0.0, 1.0)
-          : nextProgress;
-      _curlAngleDeg = _curlAngleDeg * 0.8 + targetAngle * 0.2;
-    });
+    _curlProgress = _pullingPreviousPage
+        ? (1.0 - normX * 1.15).clamp(0.0, 1.0)
+        : nextProgress;
+    _curlAngleDeg = _curlAngleDeg * 0.8 + targetAngle * 0.2;
+    _pushCurlParams();
   }
 
   void _onDragEnd(DragEndDetails details, Size viewportSize) {
@@ -333,42 +379,58 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     final pagesToSweep = math.min(4, math.max(1, pageCount - 1));
 
     _settleController.stop();
-    setState(() {
-      _pullingPreviousPage = false;
-      _benchmarkResult = null;
-      _benchmarkFrameProgress = 0;
-      _showHud = true;
-    });
+    _pullingPreviousPage = false;
+
+    // Pre-allocate full viewport swapchain textures before timed sweep starts.
+    if (_lastViewportSize.width > 1.0 && _lastViewportSize.height > 1.0) {
+      renderer.warmUp(
+        logicalSize: _lastViewportSize,
+        devicePixelRatio: _lastDevicePixelRatio,
+        swapchainFrames: 4,
+      );
+    }
+
+    _benchmarkStepNotifier.value = 0;
 
     final harness = BenchmarkHarness(
       totalFrames: 600,
       pagesToSweep: pagesToSweep,
+      gpuTracker: _gpuTracker,
       onStep: (pageOffset, progress, angleDeg, frameIdx) {
         if (!mounted) return;
-        setState(() {
-          _currentPage = pageOffset % math.max(1, pageCount - 1);
-          _curlProgress = progress;
-          _curlAngleDeg = angleDeg;
-          _benchmarkFrameProgress = frameIdx + 1;
-        });
+        _currentPage = pageOffset % math.max(1, pageCount - 1);
+        _curlProgress = progress;
+        _curlAngleDeg = angleDeg;
+        _pushCurlParams();
+
+        final stepNum = frameIdx + 1;
+        if (frameIdx == 0 ||
+            stepNum % _hudSweepThrottleStride == 0 ||
+            stepNum == 600) {
+          _benchmarkStepNotifier.value = stepNum;
+        }
       },
       onComplete: (result) {
         if (!mounted) return;
+        _curlProgress = 0.28;
+        _curlAngleDeg = 12.0;
+        _pushCurlParams();
         setState(() {
           _benchmarkResult = result;
           _benchmarkHarness = null;
-          _curlProgress = 0.28;
-          _curlAngleDeg = 12.0;
         });
       },
     );
 
-    _benchmarkHarness = harness;
+    setState(() {
+      _benchmarkResult = null;
+      _showHud = true;
+      _benchmarkHarness = harness;
+    });
     harness.start(this);
   }
 
-  PageCurlParams _buildCurlParams() {
-    final renderer = _renderer!;
+  PageCurlParams _buildCurlParamsFor(PageCurlRenderer renderer) {
     final lastIdx = math.max(0, renderer.book.pages.length - 1);
 
     final int frontIdx;
@@ -381,7 +443,6 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       backIdx = math.min(frontIdx + 1, lastIdx);
     }
 
-    // Verso page is the reverse side of the turning leaf.
     final versoIdx = (frontIdx + 1).clamp(0, lastIdx);
 
     return PageCurlParams(
@@ -421,10 +482,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
                         stats: _coldStats!,
                         result: _benchmarkResult,
                         sourceLabel: _document?.sourceLabel ?? '',
-                        framebufferWidth: renderer?.framebufferWidth ?? 0,
-                        framebufferHeight: renderer?.framebufferHeight ?? 0,
                         benchmarkRunning: benchmarkRunning,
-                        benchmarkFrame: _benchmarkFrameProgress,
+                        benchmarkStepListenable: _benchmarkStepNotifier,
+                        fbSizeListenable: _fbSizeNotifier,
                       ),
                     ),
                 ],
@@ -473,6 +533,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
                   _panLensMode = false;
                 }
               });
+              _pushCurlParams();
             },
           ),
           if (_zoom > 1.05)
@@ -490,13 +551,19 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             ),
             selected: _showVersoText,
             visualDensity: VisualDensity.compact,
-            onSelected: (v) => setState(() => _showVersoText = v),
+            onSelected: (v) {
+              setState(() => _showVersoText = v);
+              _pushCurlParams();
+            },
           ),
           FilterChip(
             label: const Text('Optical Stem'),
             selected: _opticalStemBoost,
             visualDensity: VisualDensity.compact,
-            onSelected: (v) => setState(() => _opticalStemBoost = v),
+            onSelected: (v) {
+              setState(() => _opticalStemBoost = v);
+              _pushCurlParams();
+            },
           ),
           FilterChip(
             label: const Text('HUD'),
@@ -507,11 +574,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           FilledButton.tonalIcon(
             onPressed: _loading ? null : _toggleBenchmark,
             icon: Icon(benchmarkRunning ? Icons.stop : Icons.speed, size: 16),
-            label: Text(
-              benchmarkRunning
-                  ? 'Stop ($_benchmarkFrameProgress/600)'
-                  : '600-Frame Sweep',
-            ),
+            label: Text(benchmarkRunning ? 'Stop Sweep' : '600-Frame Sweep'),
           ),
           OutlinedButton.icon(
             onPressed: (_loading || _loadingLiveCorpus || benchmarkRunning)
@@ -560,11 +623,12 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     }
 
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    final params = _buildCurlParams();
+    _lastDevicePixelRatio = dpr;
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final size = constraints.biggest;
+        _lastViewportSize = size;
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
           onPanStart: (d) => _onDragStart(d, size),
@@ -576,7 +640,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
               painter: _GpuPageCurlPainter(
                 renderer: renderer,
                 devicePixelRatio: dpr,
-                params: params,
+                paramsListenable: _curlNotifier,
+                gpuTracker: _gpuTracker,
+                onFramebufferSize: _onFramebufferResized,
               ),
             ),
           ),
@@ -586,6 +652,33 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   }
 
   Widget _buildControlDock(int pageCount, bool benchmarkRunning) {
+    // Bypass ValueListenableBuilder subscription completely while the 600-frame
+    // sweep runs so Material sliders incur zero BUILD/LAYOUT frames.
+    if (benchmarkRunning) {
+      return _buildControlDockContainer(
+        pageCount: pageCount,
+        benchmarkRunning: true,
+        params: _curlNotifier.value,
+      );
+    }
+
+    return ValueListenableBuilder<PageCurlParams>(
+      valueListenable: _curlNotifier,
+      builder: (context, params, _) {
+        return _buildControlDockContainer(
+          pageCount: pageCount,
+          benchmarkRunning: false,
+          params: params,
+        );
+      },
+    );
+  }
+
+  Widget _buildControlDockContainer({
+    required int pageCount,
+    required bool benchmarkRunning,
+    required PageCurlParams params,
+  }) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       decoration: const BoxDecoration(
@@ -597,10 +690,13 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           IconButton(
             tooltip: 'Previous Page',
             onPressed: (!benchmarkRunning && _currentPage > 0)
-                ? () => setState(() {
-                    _currentPage--;
-                    _curlProgress = 0.0;
-                  })
+                ? () {
+                    setState(() {
+                      _currentPage--;
+                      _curlProgress = 0.0;
+                    });
+                    _pushCurlParams();
+                  }
                 : null,
             icon: const Icon(Icons.chevron_left),
           ),
@@ -614,10 +710,13 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           IconButton(
             tooltip: 'Next Page',
             onPressed: (!benchmarkRunning && _currentPage + 1 < pageCount)
-                ? () => setState(() {
-                    _currentPage++;
-                    _curlProgress = 0.0;
-                  })
+                ? () {
+                    setState(() {
+                      _currentPage++;
+                      _curlProgress = 0.0;
+                    });
+                    _pushCurlParams();
+                  }
                 : null,
             icon: const Icon(Icons.chevron_right),
           ),
@@ -626,18 +725,17 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             flex: 3,
             child: _LabeledSlider(
               label: 'Curl t',
-              valueLabel: _curlProgress.toStringAsFixed(2),
-              value: _curlProgress,
+              valueLabel: params.progress.toStringAsFixed(2),
+              value: params.progress,
               min: 0.0,
               max: 1.0,
               onChanged: benchmarkRunning
                   ? null
                   : (v) {
                       _settleController.stop();
-                      setState(() {
-                        _pullingPreviousPage = false;
-                        _curlProgress = v;
-                      });
+                      _pullingPreviousPage = false;
+                      _curlProgress = v;
+                      _pushCurlParams();
                     },
             ),
           ),
@@ -646,13 +744,16 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             flex: 2,
             child: _LabeledSlider(
               label: 'Angle',
-              valueLabel: '${_curlAngleDeg.toStringAsFixed(0)}°',
-              value: _curlAngleDeg,
+              valueLabel: '${params.angleDeg.toStringAsFixed(0)}°',
+              value: params.angleDeg,
               min: -25.0,
               max: 25.0,
               onChanged: benchmarkRunning
                   ? null
-                  : (v) => setState(() => _curlAngleDeg = v),
+                  : (v) {
+                      _curlAngleDeg = v;
+                      _pushCurlParams();
+                    },
             ),
           ),
           const SizedBox(width: 12),
@@ -660,13 +761,16 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             flex: 2,
             child: _LabeledSlider(
               label: 'Radius',
-              valueLabel: '${_curlRadius.toStringAsFixed(0)}px',
-              value: _curlRadius,
+              valueLabel: '${params.baseRadius.toStringAsFixed(0)}px',
+              value: params.baseRadius,
               min: 20.0,
               max: 120.0,
               onChanged: benchmarkRunning
                   ? null
-                  : (v) => setState(() => _curlRadius = v),
+                  : (v) {
+                      _curlRadius = v;
+                      _pushCurlParams();
+                    },
             ),
           ),
         ],
@@ -675,26 +779,34 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   }
 }
 
-/// Pure GPU `CustomPainter` — zero Flutter text rasterizer calls.
+/// Pure GPU `CustomPainter` driven directly by `paramsListenable` — zero
+/// Flutter text rasterizer calls and zero widget-tree rebuilds per frame.
 final class _GpuPageCurlPainter extends CustomPainter {
   const _GpuPageCurlPainter({
     required this.renderer,
     required this.devicePixelRatio,
-    required this.params,
-  });
+    required this.paramsListenable,
+    required this.gpuTracker,
+    required this.onFramebufferSize,
+  }) : super(repaint: paramsListenable);
 
   final PageCurlRenderer renderer;
   final double devicePixelRatio;
-  final PageCurlParams params;
+  final ValueListenable<PageCurlParams> paramsListenable;
+  final GpuCompletionTracker gpuTracker;
+  final void Function(int width, int height) onFramebufferSize;
 
   @override
   void paint(Canvas canvas, Size size) {
     final ui.Image? image = renderer.renderFrame(
       logicalSize: size,
       devicePixelRatio: devicePixelRatio,
-      params: params,
+      params: paramsListenable.value,
+      gpuTracker: gpuTracker,
     );
     if (image == null) return;
+
+    onFramebufferSize(image.width, image.height);
 
     final src = Rect.fromLTWH(
       0,
@@ -715,16 +827,7 @@ final class _GpuPageCurlPainter extends CustomPainter {
   bool shouldRepaint(covariant _GpuPageCurlPainter oldDelegate) {
     return oldDelegate.renderer != renderer ||
         oldDelegate.devicePixelRatio != devicePixelRatio ||
-        oldDelegate.params.frontPageIndex != params.frontPageIndex ||
-        oldDelegate.params.backPageIndex != params.backPageIndex ||
-        oldDelegate.params.versoPageIndex != params.versoPageIndex ||
-        oldDelegate.params.progress != params.progress ||
-        oldDelegate.params.angleDeg != params.angleDeg ||
-        oldDelegate.params.baseRadius != params.baseRadius ||
-        oldDelegate.params.zoom != params.zoom ||
-        oldDelegate.params.zoomPan != params.zoomPan ||
-        oldDelegate.params.showVersoText != params.showVersoText ||
-        oldDelegate.params.opticalStemBoost != params.opticalStemBoost;
+        oldDelegate.paramsListenable != paramsListenable;
   }
 }
 
@@ -813,19 +916,17 @@ final class _BenchmarkHudPanel extends StatelessWidget {
     required this.stats,
     required this.result,
     required this.sourceLabel,
-    required this.framebufferWidth,
-    required this.framebufferHeight,
     required this.benchmarkRunning,
-    required this.benchmarkFrame,
+    required this.benchmarkStepListenable,
+    required this.fbSizeListenable,
   });
 
   final ColdPipelineStats stats;
   final BenchmarkResult? result;
   final String sourceLabel;
-  final int framebufferWidth;
-  final int framebufferHeight;
   final bool benchmarkRunning;
-  final int benchmarkFrame;
+  final ValueListenable<int> benchmarkStepListenable;
+  final ValueListenable<(int, int)> fbSizeListenable;
 
   @override
   Widget build(BuildContext context) {
@@ -838,62 +939,76 @@ final class _BenchmarkHudPanel extends StatelessWidget {
     );
 
     return IgnorePointer(
-      child: Container(
-        width: 292,
-        padding: const EdgeInsets.all(10),
-        decoration: BoxDecoration(
-          color: const Color(0xCC12100E),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: const Color(0xFF3A3129)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text(
-              'GPU SLUG TELEMETRY',
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.8,
-                color: Color(0xFFD4A559),
-              ),
+      child: ListenableBuilder(
+        listenable: Listenable.merge([
+          benchmarkStepListenable,
+          fbSizeListenable,
+        ]),
+        builder: (context, _) {
+          final (fbW, fbH) = fbSizeListenable.value;
+          final step = benchmarkStepListenable.value;
+
+          return Container(
+            width: 304,
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xCC12100E),
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: const Color(0xFF3A3129)),
             ),
-            const SizedBox(height: 4),
-            Text(
-              'Corpus   : $sourceLabel\n'
-              'Pages    : ${stats.pageCount} (${stats.totalCharacters} chars)\n'
-              'FB Res   : ${framebufferWidth}x$framebufferHeight px\n'
-              'Atlas    : ${stats.uniqueGlyphCount} glyphs, ${stats.totalCurves} curves\n'
-              'CurveTex : ${stats.curveTexWidth}x${stats.curveTexHeight} RGBA32F\n'
-              'BandTex  : ${stats.bandTexWidth}x${stats.bandTexHeight} RGBA8\n'
-              'ColdBake : ${stats.fontAndAtlasBakeMs.toStringAsFixed(2)} ms\n'
-              'Layout   : ${stats.avgPerPageLayoutMs.toStringAsFixed(2)} ms/pg\n'
-              'MeshBld  : ${stats.pageMeshBuildMs.toStringAsFixed(2)} ms/pg',
-              style: mono,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'GPU SLUG TELEMETRY',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.8,
+                    color: Color(0xFFD4A559),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Corpus   : $sourceLabel\n'
+                  'Pages    : ${stats.pageCount} (${stats.totalCharacters} chars)\n'
+                  'FB Res   : ${fbW}x$fbH px\n'
+                  'Atlas    : ${stats.uniqueGlyphCount} glyphs, ${stats.totalCurves} curves\n'
+                  'CurveTex : ${stats.curveTexWidth}x${stats.curveTexHeight} RGBA32F\n'
+                  'BandTex  : ${stats.bandTexWidth}x${stats.bandTexHeight} RGBA8\n'
+                  'ColdBake : ${stats.fontAndAtlasBakeMs.toStringAsFixed(2)} ms\n'
+                  'Layout   : ${stats.avgPerPageLayoutMs.toStringAsFixed(2)} ms/pg\n'
+                  'MeshBld  : ${stats.pageMeshBuildMs.toStringAsFixed(2)} ms/pg',
+                  style: mono,
+                ),
+                if (benchmarkRunning) ...[
+                  const Divider(height: 12, color: Color(0xFF3A3129)),
+                  Text(
+                    'SWEEP RUNNING: $step / 600 frames...',
+                    style: mono.copyWith(color: const Color(0xFFFFD180)),
+                  ),
+                ] else if (result != null) ...[
+                  const Divider(height: 12, color: Color(0xFF3A3129)),
+                  Text(
+                    '600-FRAME SWEEP (${result!.pagesSwept} pages)\n'
+                    'Eff FPS  : ${result!.effectiveFps.toStringAsFixed(1)} fps\n'
+                    'Build ms : p50=${result!.buildP50Ms.toStringAsFixed(2)} '
+                    'p95=${result!.buildP95Ms.toStringAsFixed(2)} '
+                    'p99=${result!.buildP99Ms.toStringAsFixed(2)}\n'
+                    'Raster ms: p50=${result!.rasterP50Ms.toStringAsFixed(2)} '
+                    'p95=${result!.rasterP95Ms.toStringAsFixed(2)} '
+                    'p99=${result!.rasterP99Ms.toStringAsFixed(2)}\n'
+                    'GPU ms   : p50=${result!.gpuP50Ms.toStringAsFixed(2)} '
+                    'p95=${result!.gpuP95Ms.toStringAsFixed(2)} '
+                    'p99=${result!.gpuP99Ms.toStringAsFixed(2)}',
+                    style: mono.copyWith(color: const Color(0xFFA7E8B5)),
+                  ),
+                ],
+              ],
             ),
-            if (benchmarkRunning) ...[
-              const Divider(height: 12, color: Color(0xFF3A3129)),
-              Text(
-                'SWEEP RUNNING: $benchmarkFrame / 600 frames...',
-                style: mono.copyWith(color: const Color(0xFFFFD180)),
-              ),
-            ] else if (result != null) ...[
-              const Divider(height: 12, color: Color(0xFF3A3129)),
-              Text(
-                '600-FRAME SWEEP (${result!.pagesSwept} pages)\n'
-                'Eff FPS  : ${result!.effectiveFps.toStringAsFixed(1)} fps\n'
-                'Build ms : p50=${result!.buildP50Ms.toStringAsFixed(2)} '
-                'p95=${result!.buildP95Ms.toStringAsFixed(2)} '
-                'p99=${result!.buildP99Ms.toStringAsFixed(2)}\n'
-                'Raster ms: p50=${result!.rasterP50Ms.toStringAsFixed(2)} '
-                'p95=${result!.rasterP95Ms.toStringAsFixed(2)} '
-                'p99=${result!.rasterP99Ms.toStringAsFixed(2)}',
-                style: mono.copyWith(color: const Color(0xFFA7E8B5)),
-              ),
-            ],
-          ],
-        ),
+          );
+        },
       ),
     );
   }
