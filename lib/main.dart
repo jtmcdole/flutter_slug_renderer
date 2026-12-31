@@ -124,6 +124,13 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   }
 
   Future<void> _initializeEngine({required bool loadLive}) async {
+    if (loadLive && (_loading || _loadingLiveCorpus)) return;
+    if (loadLive) {
+      _benchmarkHarness?.cancel();
+      _benchmarkHarness = null;
+      _settleController.stop();
+    }
+
     setState(() {
       if (loadLive) {
         _loadingLiveCorpus = true;
@@ -133,6 +140,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       _initError = null;
     });
 
+    HbFontEngine? newEngine;
     try {
       final fontBytesData = await rootBundle.load(_fontAssetPath);
       final fontBytes = fontBytesData.buffer.asUint8List(
@@ -148,6 +156,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
         'gpu_text.loadFont',
         () => HbFontEngine.fromBytes(fontBytes),
       );
+      newEngine = engine;
 
       const layoutConfig = PageLayoutConfig();
       final book = GpuTimeline.run(
@@ -181,17 +190,19 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           ? prebuildMs / prebuildCount
           : 0.0;
 
+      if (!mounted) {
+        newEngine.dispose();
+        newEngine = null;
+        return;
+      }
+
       // Pre-link GLES/Impeller shader pipelines while the loading indicator is
       // still active so the first interactive PAINT frame renders without stall.
       renderer.warmUp(swapchainFrames: 2);
 
       final prevEngine = _fontEngine;
-      if (!mounted) {
-        engine.dispose();
-        return;
-      }
-
       _fontEngine = engine;
+      newEngine = null;
       _document = doc;
       _renderer = renderer;
       _currentPage = 0;
@@ -217,6 +228,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       });
       prevEngine?.dispose();
     } catch (err, stack) {
+      newEngine?.dispose();
       debugPrint('gpu_text init error: $err\n$stack');
       if (!mounted) return;
       setState(() {
@@ -364,6 +376,8 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   }
 
   void _toggleBenchmark() {
+    if (_loading || _loadingLiveCorpus) return;
+
     final active = _benchmarkHarness;
     if (active != null && active.isRunning) {
       active.cancel();
@@ -572,7 +586,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             onSelected: (v) => setState(() => _showHud = v),
           ),
           FilledButton.tonalIcon(
-            onPressed: _loading ? null : _toggleBenchmark,
+            onPressed: (_loading || _loadingLiveCorpus)
+                ? null
+                : _toggleBenchmark,
             icon: Icon(benchmarkRunning ? Icons.stop : Icons.speed, size: 16),
             label: Text(benchmarkRunning ? 'Stop Sweep' : '600-Frame Sweep'),
           ),
@@ -806,21 +822,27 @@ final class _GpuPageCurlPainter extends CustomPainter {
     );
     if (image == null) return;
 
-    onFramebufferSize(image.width, image.height);
+    try {
+      onFramebufferSize(image.width, image.height);
 
-    final src = Rect.fromLTWH(
-      0,
-      0,
-      image.width.toDouble(),
-      image.height.toDouble(),
-    );
-    final dst = Offset.zero & size;
-    canvas.drawImageRect(
-      image,
-      src,
-      dst,
-      Paint()..filterQuality = FilterQuality.none,
-    );
+      final src = Rect.fromLTWH(
+        0,
+        0,
+        image.width.toDouble(),
+        image.height.toDouble(),
+      );
+      final dst = Offset.zero & size;
+      canvas.drawImageRect(
+        image,
+        src,
+        dst,
+        Paint()..filterQuality = FilterQuality.none,
+      );
+    } finally {
+      // Canvas.drawImageRect retains the engine DlImage synchronously; release
+      // the Dart handle immediately so GpuImageSurface can reuse the texture.
+      image.dispose();
+    }
   }
 
   @override

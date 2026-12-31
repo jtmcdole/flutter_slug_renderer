@@ -188,6 +188,21 @@ void main() {
       tracker.recordLatencyMs(99.0);
       expect(tracker.percentiles(), equals((3.0, 10.0, 10.0)));
 
+      // Stale callbacks from a previous session are ignored even after a new
+      // session starts.
+      final firstSession = tracker.sessionId;
+      tracker.reset();
+      tracker.startSession();
+      final secondSession = tracker.sessionId;
+      expect(secondSession, greaterThan(firstSession));
+
+      tracker.recordLatencyMs(42.0, sessionId: firstSession);
+      expect(tracker.sampleCount, equals(0));
+
+      tracker.recordLatencyMs(2.5, sessionId: secondSession);
+      expect(tracker.sampleCount, equals(1));
+      expect(tracker.percentiles(), equals((2.5, 2.5, 2.5)));
+
       tracker.reset();
       expect(tracker.sampleCount, equals(0));
       expect(tracker.percentiles(), equals((0.0, 0.0, 0.0)));

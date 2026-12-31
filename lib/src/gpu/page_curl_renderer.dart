@@ -611,7 +611,8 @@ final class PageCurlRenderer {
   }) {
     if (book.pages.isEmpty ||
         logicalSize.width <= 1.0 ||
-        logicalSize.height <= 1.0) {
+        logicalSize.height <= 1.0 ||
+        swapchainFrames <= 0) {
       return;
     }
     GpuTimeline.run('gpu_text.warmUp', () {
@@ -624,18 +625,35 @@ final class PageCurlRenderer {
         angleDeg: 12.0,
         baseRadius: 56.0,
       );
-      for (var i = 0; i < swapchainFrames; i++) {
-        renderFrame(
-          logicalSize: logicalSize,
-          devicePixelRatio: devicePixelRatio,
-          params: dummyParams,
-        );
+      // Retain handles across the loop so GpuImageSurface allocates distinct
+      // pool textures, then dispose all handles immediately to avoid pinning
+      // backing textures until Dart GC.
+      final warmupImages = <ui.Image>[];
+      try {
+        for (var i = 0; i < swapchainFrames; i++) {
+          final image = renderFrame(
+            logicalSize: logicalSize,
+            devicePixelRatio: devicePixelRatio,
+            params: dummyParams,
+          );
+          if (image != null) {
+            warmupImages.add(image);
+          }
+        }
+      } finally {
+        for (final image in warmupImages) {
+          image.dispose();
+        }
       }
     });
   }
 
   /// Renders the 3-layer 3D page turn at native physical framebuffer dimensions
   /// (`ceil(logicalSize * dpr)`) and returns the resulting GPU-backed [ui.Image].
+  ///
+  /// Callers own the returned [ui.Image] handle and must call `dispose()` once
+  /// it has been recorded into a `Canvas` or is no longer needed so the
+  /// underlying `GpuImageSurface` backing texture can be reused.
   ui.Image? renderFrame({
     required ui.Size logicalSize,
     required double devicePixelRatio,
@@ -655,42 +673,47 @@ final class PageCurlRenderer {
 
       final surface = _surface!;
       final frame = surface.acquireNextFrame();
-      final cmd = gpu.gpuContext.createCommandBuffer();
+      try {
+        final cmd = gpu.gpuContext.createCommandBuffer();
 
-      final renderTarget = gpu.RenderTarget.singleColor(
-        gpu.ColorAttachment(
-          texture: frame.colorTexture,
-          loadAction: gpu.LoadAction.clear,
-          storeAction: gpu.StoreAction.store,
-          clearValue: _deskClearColor,
-        ),
-        depthStencilAttachment: gpu.DepthStencilAttachment(
-          texture: _depthTexture!,
-          depthLoadAction: gpu.LoadAction.clear,
-          depthStoreAction: gpu.StoreAction.dontCare,
-          depthClearValue: 1.0,
-          stencilLoadAction: gpu.LoadAction.clear,
-          stencilStoreAction: gpu.StoreAction.dontCare,
-          stencilClearValue: 0,
-        ),
-      );
+        final renderTarget = gpu.RenderTarget.singleColor(
+          gpu.ColorAttachment(
+            texture: frame.colorTexture,
+            loadAction: gpu.LoadAction.clear,
+            storeAction: gpu.StoreAction.store,
+            clearValue: _deskClearColor,
+          ),
+          depthStencilAttachment: gpu.DepthStencilAttachment(
+            texture: _depthTexture!,
+            depthLoadAction: gpu.LoadAction.clear,
+            depthStoreAction: gpu.StoreAction.dontCare,
+            depthClearValue: 1.0,
+            stencilLoadAction: gpu.LoadAction.clear,
+            stencilStoreAction: gpu.StoreAction.dontCare,
+            stencilClearValue: 0,
+          ),
+        );
 
-      final pass = cmd.createRenderPass(renderTarget);
-      pass.setViewport(gpu.Viewport(x: 0, y: 0, width: physW, height: physH));
-      pass.setDepthWriteEnable(false);
-      pass.setDepthCompareOperation(gpu.CompareFunction.always);
-      pass.setCullMode(gpu.CullMode.none);
-      pass.setPrimitiveType(gpu.PrimitiveType.triangle);
+        final pass = cmd.createRenderPass(renderTarget);
+        pass.setViewport(gpu.Viewport(x: 0, y: 0, width: physW, height: physH));
+        pass.setDepthWriteEnable(false);
+        pass.setDepthCompareOperation(gpu.CompareFunction.always);
+        pass.setCullMode(gpu.CullMode.none);
+        pass.setPrimitiveType(gpu.PrimitiveType.triangle);
 
-      final geom = _computeFrameGeometry(logicalSize, physW, physH, params);
-      if (geom.isCurling) {
-        _encodeCurlingLayers(pass, geom, params);
-      } else {
-        _encodeFlatLayer(pass, geom, params);
+        final geom = _computeFrameGeometry(logicalSize, physW, physH, params);
+        if (geom.isCurling) {
+          _encodeCurlingLayers(pass, geom, params);
+        } else {
+          _encodeFlatLayer(pass, geom, params);
+        }
+
+        frame.present(cmd);
+        _submitCommandBuffer(cmd, gpuTracker);
+      } catch (_) {
+        frame.discard();
+        rethrow;
       }
-
-      frame.present(cmd);
-      _submitCommandBuffer(cmd, gpuTracker);
       return surface.currentImage;
     });
   }
@@ -921,11 +944,16 @@ final class PageCurlRenderer {
   ) {
     GpuTimeline.run('gpu_text.submit', () {
       if (gpuTracker != null && gpuTracker.isActive) {
+        final sessionId = gpuTracker.sessionId;
         final sw = Stopwatch()..start();
         cmd.submit(
-          completionCallback: (_) {
+          completionCallback: (bool success) {
             sw.stop();
-            gpuTracker.recordLatencyMs(sw.elapsedMicroseconds / 1000.0);
+            if (!success) return;
+            gpuTracker.recordLatencyMs(
+              sw.elapsedMicroseconds / 1000.0,
+              sessionId: sessionId,
+            );
           },
         );
       } else {

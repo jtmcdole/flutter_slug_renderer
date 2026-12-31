@@ -29,15 +29,23 @@ final class GpuCompletionTracker {
   final Float64List _samples;
   int _writeIndex = 0;
   int _count = 0;
+  int _sessionId = 0;
   bool _active = false;
 
   /// Whether GPU completion callbacks should be attached and recorded.
   bool get isActive => _active;
 
+  /// Monotonically increasing session identifier incremented on [startSession].
+  ///
+  /// Capture this token before submitting asynchronous GPU work and pass it to
+  /// [recordLatencyMs] so late callbacks from a prior session are ignored.
+  int get sessionId => _sessionId;
+
   /// Number of recorded samples currently stored in the buffer.
   int get sampleCount => _count;
 
   void startSession() {
+    _sessionId++;
     _active = true;
   }
 
@@ -51,8 +59,12 @@ final class GpuCompletionTracker {
   }
 
   /// Records a single submit-to-GPU-complete duration in milliseconds.
-  void recordLatencyMs(double ms) {
+  ///
+  /// When [sessionId] is provided and does not match the current session, the
+  /// sample is dropped as stale.
+  void recordLatencyMs(double ms, {int? sessionId}) {
     if (!_active || ms < 0.0 || !ms.isFinite) return;
+    if (sessionId != null && sessionId != _sessionId) return;
     _samples[_writeIndex] = ms;
     _writeIndex = (_writeIndex + 1) % _samples.length;
     if (_count < _samples.length) {
