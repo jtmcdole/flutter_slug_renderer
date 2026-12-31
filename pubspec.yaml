@@ -66,12 +66,28 @@ flutter:
   assets:
     - assets/fonts/EBGaramond.ttf
     - assets/corpus/maltese_falcon.html
-    - build/shaderbundles/gpu_text.shaderbundle
-    - shaders/page_curl_math.glsl
-    - shaders/paper_sheet.vert
-    - shaders/paper_sheet.frag
-    - shaders/slug_text.vert
-    - shaders/slug_text.frag
+    - path: build/shaderbundles/gpu_text.shaderbundle
+      platforms:
+        - android
+        - ios
+        - linux
+        - macos
+        - windows
+    - path: shaders/page_curl_math.glsl
+      platforms:
+        - web
+    - path: shaders/paper_sheet.vert
+      platforms:
+        - web
+    - path: shaders/paper_sheet.frag
+      platforms:
+        - web
+    - path: shaders/slug_text.vert
+      platforms:
+        - web
+    - path: shaders/slug_text.frag
+      platforms:
+        - web
 
   # To add assets to your application, add an assets section, like this:
   # assets:
