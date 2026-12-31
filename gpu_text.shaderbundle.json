@@ -1,0 +1,18 @@
+{
+  "PaperSheetVertex": {
+    "type": "vertex",
+    "file": "shaders/paper_sheet.vert"
+  },
+  "PaperSheetFragment": {
+    "type": "fragment",
+    "file": "shaders/paper_sheet.frag"
+  },
+  "SlugTextVertex": {
+    "type": "vertex",
+    "file": "shaders/slug_text.vert"
+  },
+  "SlugTextFragment": {
+    "type": "fragment",
+    "file": "shaders/slug_text.frag"
+  }
+}
