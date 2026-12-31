@@ -237,6 +237,11 @@ final class PageCurlRenderer {
   static const String shaderBundleAssetPath =
       'build/shaderbundles/gpu_text.shaderbundle';
 
+  /// Fixed round-robin color render-target ring size (matches `HostBuffer`'s
+  /// 4-frame rotation and avoids Flutter 3.50 `GpuImageSurface` unbounded pool
+  /// growth under low-allocation render loops — flutter/flutter#197643).
+  static const int colorRingLength = 4;
+
   static const double _camDist = 1800.0;
 
   // Disjoint 3-bit hardware stencil masks for Front-to-Back (L3 -> L2 -> L1).
@@ -568,7 +573,8 @@ final class PageCurlRenderer {
   late final ByteData _uniformScratch;
   late final gpu.BindingSet _slugTextureBindingSet;
 
-  gpu.GpuImageSurface? _surface;
+  List<gpu.Texture> _colorRing = const [];
+  int _colorRingCursor = 0;
   gpu.Texture? _depthTexture;
   int _fbWidth = 0;
   int _fbHeight = 0;
@@ -601,13 +607,13 @@ final class PageCurlRenderer {
     });
   }
 
-  /// Pre-links GLES/Impeller shader programs and pre-allocates
-  /// [swapchainFrames] `GpuImageSurface` backing textures so the first
-  /// interactive frame and benchmark sweep start stall-free.
+  /// Pre-links GLES/Impeller shader programs and initializes [swapchainFrames]
+  /// ring-buffer color textures so the first interactive frame and benchmark
+  /// sweep run without lazy `TexImage2DInitialization` stalls.
   void warmUp({
     ui.Size logicalSize = const ui.Size(64, 64),
     double devicePixelRatio = 1.0,
-    int swapchainFrames = 4,
+    int swapchainFrames = colorRingLength,
   }) {
     if (book.pages.isEmpty ||
         logicalSize.width <= 1.0 ||
@@ -625,35 +631,23 @@ final class PageCurlRenderer {
         angleDeg: 12.0,
         baseRadius: 56.0,
       );
-      // Retain handles across the loop so GpuImageSurface allocates distinct
-      // pool textures, then dispose all handles immediately to avoid pinning
-      // backing textures until Dart GC.
-      final warmupImages = <ui.Image>[];
-      try {
-        for (var i = 0; i < swapchainFrames; i++) {
-          final image = renderFrame(
-            logicalSize: logicalSize,
-            devicePixelRatio: devicePixelRatio,
-            params: dummyParams,
-          );
-          if (image != null) {
-            warmupImages.add(image);
-          }
-        }
-      } finally {
-        for (final image in warmupImages) {
-          image.dispose();
-        }
+      for (var i = 0; i < swapchainFrames; i++) {
+        final image = renderFrame(
+          logicalSize: logicalSize,
+          devicePixelRatio: devicePixelRatio,
+          params: dummyParams,
+        );
+        image?.dispose();
       }
     });
   }
 
   /// Renders the 3-layer 3D page turn at native physical framebuffer dimensions
-  /// (`ceil(logicalSize * dpr)`) and returns the resulting GPU-backed [ui.Image].
+  /// (`ceil(logicalSize * dpr)`) into the next slot of the bounded color ring
+  /// and returns a GPU-backed [ui.Image].
   ///
   /// Callers own the returned [ui.Image] handle and must call `dispose()` once
-  /// it has been recorded into a `Canvas` or is no longer needed so the
-  /// underlying `GpuImageSurface` backing texture can be reused.
+  /// it has been recorded into a `Canvas` or is no longer needed.
   ui.Image? renderFrame({
     required ui.Size logicalSize,
     required double devicePixelRatio,
@@ -671,50 +665,45 @@ final class PageCurlRenderer {
 
       _hostBuffer.reset();
 
-      final surface = _surface!;
-      final frame = surface.acquireNextFrame();
-      try {
-        final cmd = gpu.gpuContext.createCommandBuffer();
+      final colorTexture = _colorRing[_colorRingCursor];
+      _colorRingCursor = (_colorRingCursor + 1) % _colorRing.length;
 
-        final renderTarget = gpu.RenderTarget.singleColor(
-          gpu.ColorAttachment(
-            texture: frame.colorTexture,
-            loadAction: gpu.LoadAction.clear,
-            storeAction: gpu.StoreAction.store,
-            clearValue: _deskClearColor,
-          ),
-          depthStencilAttachment: gpu.DepthStencilAttachment(
-            texture: _depthTexture!,
-            depthLoadAction: gpu.LoadAction.clear,
-            depthStoreAction: gpu.StoreAction.dontCare,
-            depthClearValue: 1.0,
-            stencilLoadAction: gpu.LoadAction.clear,
-            stencilStoreAction: gpu.StoreAction.dontCare,
-            stencilClearValue: 0,
-          ),
-        );
+      final cmd = gpu.gpuContext.createCommandBuffer();
 
-        final pass = cmd.createRenderPass(renderTarget);
-        pass.setViewport(gpu.Viewport(x: 0, y: 0, width: physW, height: physH));
-        pass.setDepthWriteEnable(false);
-        pass.setDepthCompareOperation(gpu.CompareFunction.always);
-        pass.setCullMode(gpu.CullMode.none);
-        pass.setPrimitiveType(gpu.PrimitiveType.triangle);
+      final renderTarget = gpu.RenderTarget.singleColor(
+        gpu.ColorAttachment(
+          texture: colorTexture,
+          loadAction: gpu.LoadAction.clear,
+          storeAction: gpu.StoreAction.store,
+          clearValue: _deskClearColor,
+        ),
+        depthStencilAttachment: gpu.DepthStencilAttachment(
+          texture: _depthTexture!,
+          depthLoadAction: gpu.LoadAction.clear,
+          depthStoreAction: gpu.StoreAction.dontCare,
+          depthClearValue: 1.0,
+          stencilLoadAction: gpu.LoadAction.clear,
+          stencilStoreAction: gpu.StoreAction.dontCare,
+          stencilClearValue: 0,
+        ),
+      );
 
-        final geom = _computeFrameGeometry(logicalSize, physW, physH, params);
-        if (geom.isCurling) {
-          _encodeCurlingLayers(pass, geom, params);
-        } else {
-          _encodeFlatLayer(pass, geom, params);
-        }
+      final pass = cmd.createRenderPass(renderTarget);
+      pass.setViewport(gpu.Viewport(x: 0, y: 0, width: physW, height: physH));
+      pass.setDepthWriteEnable(false);
+      pass.setDepthCompareOperation(gpu.CompareFunction.always);
+      pass.setCullMode(gpu.CullMode.none);
+      pass.setPrimitiveType(gpu.PrimitiveType.triangle);
 
-        frame.present(cmd);
-        _submitCommandBuffer(cmd, gpuTracker);
-      } catch (_) {
-        frame.discard();
-        rethrow;
+      final geom = _computeFrameGeometry(logicalSize, physW, physH, params);
+      if (geom.isCurling) {
+        _encodeCurlingLayers(pass, geom, params);
+      } else {
+        _encodeFlatLayer(pass, geom, params);
       }
-      return surface.currentImage;
+
+      _submitCommandBuffer(cmd, gpuTracker);
+      return colorTexture.asImage();
     });
   }
 
@@ -1103,19 +1092,28 @@ final class PageCurlRenderer {
   }
 
   void _ensureRenderTargets(int physW, int physH) {
-    if (_surface != null && _fbWidth == physW && _fbHeight == physH) {
+    if (_colorRing.length == colorRingLength &&
+        _depthTexture != null &&
+        _fbWidth == physW &&
+        _fbHeight == physH) {
       return;
     }
 
-    if (_surface == null) {
-      _surface = gpu.gpuContext.createImageSurface(
+    // Bounded round-robin color ring keeps VRAM fixed and avoids Flutter 3.50
+    // GpuImageSurface pool growth under low-GC loops (flutter/flutter#197643).
+    _colorRing = List<gpu.Texture>.generate(
+      colorRingLength,
+      (_) => gpu.gpuContext.createTexture(
+        gpu.StorageMode.devicePrivate,
         physW,
         physH,
         format: _colorFormat,
-      );
-    } else {
-      _surface!.resize(physW, physH);
-    }
+        enableRenderTargetUsage: true,
+        enableShaderReadUsage: true,
+      ),
+      growable: false,
+    );
+    _colorRingCursor = 0;
 
     _depthTexture = gpu.gpuContext.createTexture(
       gpu.StorageMode.deviceTransient,

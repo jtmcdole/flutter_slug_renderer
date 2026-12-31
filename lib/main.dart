@@ -198,7 +198,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
 
       // Pre-link GLES/Impeller shader pipelines while the loading indicator is
       // still active so the first interactive PAINT frame renders without stall.
-      renderer.warmUp(swapchainFrames: 2);
+      renderer.warmUp(swapchainFrames: 1);
 
       final prevEngine = _fontEngine;
       _fontEngine = engine;
@@ -395,12 +395,13 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     _settleController.stop();
     _pullingPreviousPage = false;
 
-    // Pre-allocate full viewport swapchain textures before timed sweep starts.
+    // Prime every slot of the bounded color ring at full viewport dimensions so
+    // lazy GLES TexImage2DInitialization finishes before timed sweep starts.
     if (_lastViewportSize.width > 1.0 && _lastViewportSize.height > 1.0) {
       renderer.warmUp(
         logicalSize: _lastViewportSize,
         devicePixelRatio: _lastDevicePixelRatio,
-        swapchainFrames: 4,
+        swapchainFrames: PageCurlRenderer.colorRingLength,
       );
     }
 
@@ -840,7 +841,7 @@ final class _GpuPageCurlPainter extends CustomPainter {
       );
     } finally {
       // Canvas.drawImageRect retains the engine DlImage synchronously; release
-      // the Dart handle immediately so GpuImageSurface can reuse the texture.
+      // the Dart handle immediately to avoid piling up undisposed images.
       image.dispose();
     }
   }
