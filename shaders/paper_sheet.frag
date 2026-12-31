@@ -8,7 +8,26 @@ in float v_curlS;
 
 out vec4 frag_color;
 
+float paperHash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+}
+
+float smoothPaperNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  float a = paperHash(i);
+  float b = paperHash(i + vec2(1.0, 0.0));
+  float c = paperHash(i + vec2(0.0, 1.0));
+  float d = paperHash(i + vec2(1.0, 1.0));
+  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
 void main() {
+  // Compute page-space derivative at top level before conditional discard.
+  vec2 pageFwidth = fwidth(v_pagePos);
+  float pxPerPage = 1.0 / max(max(pageFwidth.x, pageFwidth.y), 1e-4);
+
   float R = max(u_frame.u_curlParams.x, 1.0);
   float curlActive = u_frame.u_curlParams.y;
   float layerMode = u_frame.u_curlParams.z;
@@ -30,9 +49,15 @@ void main() {
 
   vec3 basePaper = u_frame.u_paperColor.rgb;
 
-  // Subtle paper fiber grain (deterministic high-frequency hash, zero texture).
-  vec2 grainCoord = floor(v_pagePos * 0.5);
-  float grain = fract(sin(dot(grainCoord, vec2(12.9898, 78.233))) * 43758.5453);
+  // Smooth bilinear 2-octave paper fiber grain anchored to page coordinates:
+  // coarse weave stays block-free at 1x..6x; fine paper tooth fades in only
+  // when zoomed so 1x curls stay shimmer-free.
+  float coarseGrain = smoothPaperNoise(v_pagePos * 0.45);
+  float fineWeight = smoothstep(1.2, 4.0, pxPerPage);
+  float fineGrain = (fineWeight > 0.001)
+      ? smoothPaperNoise(v_pagePos * 2.2)
+      : 0.5;
+  float grain = mix(coarseGrain, fineGrain, 0.45 * fineWeight);
   basePaper *= (0.992 + 0.016 * grain);
 
   float light = computePaperLighting(v_pagePos, v_normal, layerMode);
