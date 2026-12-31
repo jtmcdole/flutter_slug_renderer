@@ -1,7 +1,7 @@
-import 'dart:io';
-
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:http/http.dart' as http;
+
+import 'corpus_cache.dart' as corpus_cache;
 
 /// Semantic block type parsed from Project Gutenberg HTML.
 enum BookBlockKind { chapterNumber, chapterTitle, paragraph, paragraphNoIndent }
@@ -67,24 +67,21 @@ final class GutenbergLoader {
 
   /// Synchronously loads and parses an HTML file from disk (for unit tests).
   static BookDocument loadFromFile(String path) {
-    final html = File(path).readAsStringSync();
+    final html = corpus_cache.readLocalFileSync(path);
     return parseHtml(html, sourceLabel: 'Local File');
   }
 
   /// Fetches the full Project Gutenberg #77600 HTML with temp-directory disk
-  /// caching. Throws on network failure so callers can fall back cleanly.
+  /// caching on native platforms. Throws on network failure so callers can fall
+  /// back cleanly.
   static Future<BookDocument> loadLiveOrCached({
     http.Client? client,
     Duration timeout = const Duration(seconds: 12),
   }) async {
-    final cacheFile = File(
-      '${Directory.systemTemp.path}${Platform.pathSeparator}gpu_text_pg77600.html',
-    );
-    if (await cacheFile.exists()) {
-      final cached = await cacheFile.readAsString();
-      if (cached.length > 50000) {
-        return parseHtml(cached, sourceLabel: 'Gutenberg #77600 (Cached)');
-      }
+    const cacheFilename = 'gpu_text_pg77600.html';
+    final cached = await corpus_cache.readCachedCorpusHtml(cacheFilename);
+    if (cached != null && cached.length > 50000) {
+      return parseHtml(cached, sourceLabel: 'Gutenberg #77600 (Cached)');
     }
 
     final httpClient = client ?? http.Client();
@@ -93,17 +90,12 @@ final class GutenbergLoader {
           .get(Uri.parse(gutenbergUrl))
           .timeout(timeout);
       if (response.statusCode != 200) {
-        throw HttpException(
+        throw StateError(
           'Gutenberg fetch failed with HTTP ${response.statusCode}',
-          uri: Uri.parse(gutenbergUrl),
         );
       }
       final html = response.body;
-      try {
-        await cacheFile.writeAsString(html);
-      } on FileSystemException {
-        // Caching is best-effort.
-      }
+      await corpus_cache.writeCachedCorpusHtml(cacheFilename, html);
       return parseHtml(html, sourceLabel: 'Gutenberg #77600 (Live)');
     } finally {
       if (client == null) {

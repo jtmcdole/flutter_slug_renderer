@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb;
 import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:material_ui/material_ui.dart';
@@ -133,6 +133,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     _curlNotifier.dispose();
     _benchmarkStepNotifier.dispose();
     _fbSizeNotifier.dispose();
+    _renderer?.dispose();
     _fontEngine?.dispose();
     super.dispose();
   }
@@ -155,6 +156,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     });
 
     HbFontEngine? newEngine;
+    PageCurlRenderer? newRenderer;
     try {
       final fontBytesData = await rootBundle.load(_fontAssetPath);
       final fontBytes = fontBytesData.buffer.asUint8List(
@@ -166,10 +168,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           ? await GutenbergLoader.loadLiveOrCached()
           : await GutenbergLoader.loadBundledAsset();
 
-      final engine = GpuTimeline.run(
-        'gpu_text.loadFont',
-        () => HbFontEngine.fromBytes(fontBytes),
-      );
+      final engine = await HbFontEngine.loadFromBytes(fontBytes);
       newEngine = engine;
 
       const layoutConfig = PageLayoutConfig();
@@ -193,6 +192,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       bakeSw.stop();
 
       final renderer = await PageCurlRenderer.create(atlas: atlas, book: book);
+      newRenderer = renderer;
 
       // Pre-build the first 6 pages so multi-page curl sweeps avoid mid-sweep
       // mesh build stalls, and record average per-page build time.
@@ -205,20 +205,25 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           : 0.0;
 
       if (!mounted) {
+        newRenderer.dispose();
+        newRenderer = null;
         newEngine.dispose();
         newEngine = null;
         return;
       }
 
-      // Pre-link GLES/Impeller shader pipelines while the loading indicator is
-      // still active so the first interactive PAINT frame renders without stall.
+      // Pre-link GLES/Impeller/WebGL2 shader pipelines while the loading
+      // indicator is still active so the first interactive PAINT frame renders
+      // without stall.
       renderer.warmUp(swapchainFrames: 1);
 
       final prevEngine = _fontEngine;
+      final prevRenderer = _renderer;
       _fontEngine = engine;
       newEngine = null;
       _document = doc;
       _renderer = renderer;
+      newRenderer = null;
       _currentPage = 0;
       _pullingPreviousPage = false;
       _curlNotifier.value = _buildCurlParamsFor(renderer);
@@ -240,8 +245,10 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
         _loading = false;
         _loadingLiveCorpus = false;
       });
+      prevRenderer?.dispose();
       prevEngine?.dispose();
     } catch (err, stack) {
+      newRenderer?.dispose();
       newEngine?.dispose();
       debugPrint('gpu_text init error: $err\n$stack');
       if (!mounted) return;
@@ -511,7 +518,8 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
                         stats: _coldStats!,
                         result: _benchmarkResult,
                         sourceLabel: _document?.sourceLabel ?? '',
-                        gpuAdapterLabel: widget.gpuAdapterLabel,
+                        gpuAdapterLabel:
+                            renderer?.gpuRendererName ?? widget.gpuAdapterLabel,
                         benchmarkRunning: benchmarkRunning,
                         benchmarkStepListenable: _benchmarkStepNotifier,
                         fbSizeListenable: _fbSizeNotifier,
@@ -549,7 +557,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             ),
           ),
           const Text(
-            'Slug GPU Vector Text + HarfBuzz FFI',
+            kIsWeb
+                ? 'Slug WebGL2 Vector Text + HarfBuzz WASM'
+                : 'Slug GPU Vector Text + HarfBuzz FFI',
             style: TextStyle(fontSize: 12, color: Color(0xFF9C9082)),
           ),
           const SizedBox(width: 8),
@@ -646,7 +656,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           padding: const EdgeInsets.all(24),
           child: Text(
             'Renderer initialization failed:\n${_initError ?? "Unknown error"}\n\n'
-            'Note: flutter_gpu requires Impeller (--enable-impeller).',
+            '${kIsWeb ? 'Note: Web mode requires WebGL2 + OffscreenCanvas.' : 'Note: flutter_gpu requires Impeller (--enable-impeller).'}',
             textAlign: TextAlign.center,
             style: const TextStyle(color: Color(0xFFFFB4A9)),
           ),
