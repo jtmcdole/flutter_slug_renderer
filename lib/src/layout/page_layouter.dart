@@ -10,8 +10,8 @@ final class PageLayoutConfig {
   const PageLayoutConfig({
     this.pageWidth = 540.0,
     this.pageHeight = 740.0,
-    this.marginLeft = 58.0,
-    this.marginRight = 50.0,
+    this.marginLeft = 54.0,
+    this.marginRight = 54.0,
     this.marginTop = 64.0,
     this.marginBottom = 60.0,
     this.bodyFontSize = 15.5,

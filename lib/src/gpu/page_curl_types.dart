@@ -12,6 +12,9 @@ final class PageCurlParams {
     required this.frontPageIndex,
     required this.backPageIndex,
     this.versoPageIndex,
+    this.staticPageIndex,
+    this.twoPageSpread = false,
+    this.turningBackward = false,
     this.progress = 0.0,
     this.angleDeg = 12.0,
     this.baseRadius = 56.0,
@@ -21,9 +24,27 @@ final class PageCurlParams {
     this.opticalStemBoost = true,
   });
 
-  final int frontPageIndex;
-  final int backPageIndex;
+  /// Turning leaf front face (right page on forward 2-up, left page on backward
+  /// 2-up, active page in 1-up). May be `null` on the final left-only spread.
+  final int? frontPageIndex;
+
+  /// Revealed background page underneath [frontPageIndex] on the turning side.
+  /// May be `null` (desk visible) at book start/end boundaries.
+  final int? backPageIndex;
+
+  /// Back/verso face of the turning leaf (lands face-up on the opposite half
+  /// of the book in 2-up mode).
   final int? versoPageIndex;
+
+  /// Static opposite page of a 2-up spread (`left` page during forward turn,
+  /// `right` page during backward turn; `null` on Spread 0 or in 1-up mode).
+  final int? staticPageIndex;
+
+  /// `true` = open-book 2-up spread; `false` = single-page 1-up view.
+  final bool twoPageSpread;
+
+  /// `false` = right-to-left forward turn; `true` = left-to-right backward turn.
+  final bool turningBackward;
 
   /// Curl progress in `[0.0, 1.0]`.
   final double progress;
@@ -53,6 +74,9 @@ final class PageCurlParams {
             other.frontPageIndex == frontPageIndex &&
             other.backPageIndex == backPageIndex &&
             other.versoPageIndex == versoPageIndex &&
+            other.staticPageIndex == staticPageIndex &&
+            other.twoPageSpread == twoPageSpread &&
+            other.turningBackward == turningBackward &&
             other.progress == progress &&
             other.angleDeg == angleDeg &&
             other.baseRadius == baseRadius &&
@@ -67,6 +91,9 @@ final class PageCurlParams {
     frontPageIndex,
     backPageIndex,
     versoPageIndex,
+    staticPageIndex,
+    twoPageSpread,
+    turningBackward,
     progress,
     angleDeg,
     baseRadius,
@@ -77,7 +104,7 @@ final class PageCurlParams {
   );
 }
 
-/// Byte offsets of `FrameUniforms` (`std140` layout, 7 vec4s = 112 bytes).
+/// Byte offsets of `FrameUniforms` (`std140` layout, 8 vec4s = 128 bytes).
 final class FrameUniformOffsets {
   const FrameUniformOffsets({
     required this.totalSize,
@@ -88,11 +115,12 @@ final class FrameUniformOffsets {
     required this.pageRect,
     required this.inkColor,
     required this.paperColor,
+    required this.spreadParams,
   });
 
   /// Canonical GLSL `std140` offsets used by WebGL2 and as reflection fallback.
   static const FrameUniformOffsets std140 = FrameUniformOffsets(
-    totalSize: 112,
+    totalSize: 128,
     viewportAndZoom: 0,
     camAndFb: 16,
     curlGeom: 32,
@@ -100,6 +128,7 @@ final class FrameUniformOffsets {
     pageRect: 64,
     inkColor: 80,
     paperColor: 96,
+    spreadParams: 112,
   );
 
   final int totalSize;
@@ -110,9 +139,11 @@ final class FrameUniformOffsets {
   final int pageRect;
   final int inkColor;
   final int paperColor;
+  final int spreadParams;
 }
 
-/// Resolved per-frame cylinder and camera geometry shared by native & Web.
+/// Resolved per-frame cylinder, spread placement, and camera geometry shared
+/// by native (`flutter_gpu`) and Web (`WebGL2`) renderers.
 final class FrameGeometry {
   const FrameGeometry({
     required this.logicalW,
@@ -124,14 +155,20 @@ final class FrameGeometry {
     required this.camCenterY,
     required this.curlOriginX,
     required this.curlOriginY,
+    required this.staticCurlOriginX,
     required this.dirX,
     required this.dirY,
     required this.effectiveRadius,
     required this.maxCurlS,
-    required this.pageOffsetX,
+    required this.turnPageOffsetX,
+    required this.staticPageOffsetX,
     required this.pageOffsetY,
     required this.pageW,
     required this.pageH,
+    required this.turnSpineOnRight,
+    required this.staticSpineOnRight,
+    required this.landingBlend,
+    required this.versoPaperColor,
     required this.opticalBoost,
     required this.isCurling,
   });
@@ -145,27 +182,38 @@ final class FrameGeometry {
   final double camCenterY;
   final double curlOriginX;
   final double curlOriginY;
+  final double staticCurlOriginX;
   final double dirX;
   final double dirY;
   final double effectiveRadius;
   final double maxCurlS;
-  final double pageOffsetX;
+  final double turnPageOffsetX;
+  final double staticPageOffsetX;
   final double pageOffsetY;
   final double pageW;
   final double pageH;
+  final double turnSpineOnRight;
+  final double staticSpineOnRight;
+  final double landingBlend;
+  final vm.Vector4 versoPaperColor;
   final double opticalBoost;
   final bool isCurling;
 }
 
-/// Shared constants, palette, uniform packing, and geometry helpers for
-/// `PageCurlRenderer` across `flutter_gpu` (native) and WebGL2 (Web).
+/// Shared constants, palette, spread indexing, uniform packing, and geometry
+/// helpers for `PageCurlRenderer` across `flutter_gpu` (native) and WebGL2.
 abstract final class PageCurlShared {
   static const double camDist = 1800.0;
 
-  // Disjoint 3-bit hardware stencil masks for Front-to-Back (L3 -> L2 -> L1).
+  /// Maximum GPU page meshes retained per cache (`flat`, `curled`, `verso`)
+  /// so navigating full 200+ page books stays within bounded VRAM.
+  static const int maxCachedPageMeshes = 24;
+
+  // Disjoint 4-bit hardware stencil masks for Front-to-Back (L3 -> L2 -> L1 -> L0).
   static const int stencilMaskL3 = 0x01;
   static const int stencilMaskL2 = 0x02;
   static const int stencilMaskL1 = 0x04;
+  static const int stencilMaskL0 = 0x08;
 
   // Warm library desk (#231F1C), cream paper (#FAF6EE), charcoal ink (#1E1A16).
   static final vm.Vector4 deskClearColor = vm.Vector4(0.137, 0.122, 0.110, 1.0);
@@ -184,7 +232,38 @@ abstract final class PageCurlShared {
   static final vm.Vector4 inkDark = vm.Vector4(0.118, 0.102, 0.086, 1.0);
   static final vm.Vector4 inkBleedThrough = vm.Vector4(0.16, 0.14, 0.12, 0.14);
 
-  /// Computes cylindrical fold geometry and camera focus for a single frame.
+  /// Maximum valid 2-up spread index for [pageCount] pages.
+  ///
+  /// Spread 0 shows `(null, page 0)` ("Page 1"), Spread 1 shows `(page 1, page 2)`
+  /// ("Pages 2-3"), etc. For an even [pageCount], the final spread shows the
+  /// last page alone on the left: `(pageCount - 1, null)`.
+  static int maxSpreadIndex(int pageCount) =>
+      pageCount <= 1 ? 0 : pageCount ~/ 2;
+
+  /// Returns `(leftPageIndex, rightPageIndex)` for 2-up [spreadIndex].
+  static (int?, int?) spreadPages(int spreadIndex, int pageCount) {
+    if (pageCount <= 0) return (null, null);
+    final k = spreadIndex.clamp(0, maxSpreadIndex(pageCount));
+    final leftRaw = k == 0 ? -1 : (2 * k - 1);
+    final rightRaw = 2 * k;
+    return (
+      (leftRaw >= 0 && leftRaw < pageCount) ? leftRaw : null,
+      (rightRaw >= 0 && rightRaw < pageCount) ? rightRaw : null,
+    );
+  }
+
+  /// Maps a 0-based single [pageIndex] to the 2-up spread containing it.
+  static int spreadForPage(int pageIndex, int pageCount) {
+    if (pageCount <= 1 || pageIndex <= 0) return 0;
+    return ((pageIndex + 1) ~/ 2).clamp(0, maxSpreadIndex(pageCount));
+  }
+
+  static double _smoothstep(double edge0, double edge1, double x) {
+    final u = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+  }
+
+  /// Computes cylindrical fold geometry, spread offsets, and camera focus.
   static FrameGeometry computeFrameGeometry({
     required PaginatedBook book,
     required ui.Size logicalSize,
@@ -195,24 +274,74 @@ abstract final class PageCurlShared {
     final pageW = book.config.pageWidth;
     final pageH = book.config.pageHeight;
 
-    final availW = logicalSize.width * 0.88;
-    final availH = logicalSize.height * 0.90;
-    final fitScale = math.min(availW / (pageW * 1.18), availH / pageH);
-    final effectiveZoom = params.zoom * fitScale;
+    final double fitScale;
+    final double turnPageOffsetX;
+    final double staticPageOffsetX;
+    final double turnSpineOnRight;
+    final double staticSpineOnRight;
 
-    final pageOffsetX = (logicalSize.width - pageW) * 0.5 + pageW * 0.08;
+    if (params.twoPageSpread) {
+      final availW = logicalSize.width * 0.92;
+      final availH = logicalSize.height * 0.92;
+      fitScale = math.min(availW / (pageW * 2.04), availH / pageH);
+      final spineX = logicalSize.width * 0.5;
+      final leftOffsetX = spineX - pageW;
+      final rightOffsetX = spineX;
+
+      if (params.turningBackward) {
+        turnPageOffsetX = leftOffsetX;
+        staticPageOffsetX = rightOffsetX;
+        turnSpineOnRight = 1.0;
+        staticSpineOnRight = 0.0;
+      } else {
+        turnPageOffsetX = rightOffsetX;
+        staticPageOffsetX = leftOffsetX;
+        turnSpineOnRight = 0.0;
+        staticSpineOnRight = 1.0;
+      }
+    } else {
+      final availW = logicalSize.width * 0.88;
+      final availH = logicalSize.height * 0.90;
+      fitScale = math.min(availW / (pageW * 1.18), availH / pageH);
+      final centeredX = (logicalSize.width - pageW) * 0.5;
+      turnPageOffsetX = centeredX;
+      staticPageOffsetX = centeredX;
+      turnSpineOnRight = 0.0;
+      staticSpineOnRight = 0.0;
+    }
+
+    final effectiveZoom = params.zoom * fitScale;
     final pageOffsetY = (logicalSize.height - pageH) * 0.5;
 
     final t = params.progress.clamp(0.0, 1.0);
-    final isCurling = t > 0.0005;
+    final isCurling = t > 0.0005 && params.frontPageIndex != null;
 
-    final effectiveRadius = math.max(
-      14.0,
-      params.baseRadius * (0.48 + 0.52 * math.sin(math.pi * t)),
-    );
+    final double landingBlend;
+    final double effectiveRadius;
+    final double effectiveAngleDeg;
+    if (params.twoPageSpread) {
+      // Ease angle to 0 and radius down to ~1px near t=1 so the overturned
+      // verso flap settles flush on the opposite half of the spread without
+      // a geometry or brightness pop when the spread advances.
+      landingBlend = _smoothstep(0.74, 1.0, t);
+      final angleTaper = 1.0 - _smoothstep(0.65, 1.0, t);
+      effectiveAngleDeg = params.angleDeg.clamp(-25.0, 25.0) * angleTaper;
+      final radiusTaper = 1.0 - _smoothstep(0.72, 1.0, t);
+      final rEnv = (0.45 + 0.55 * math.sin(math.pi * t)) * radiusTaper;
+      effectiveRadius = math.max(1.0, params.baseRadius * rEnv);
+    } else {
+      landingBlend = 0.0;
+      effectiveAngleDeg = params.angleDeg.clamp(-30.0, 30.0);
+      effectiveRadius = math.max(
+        14.0,
+        params.baseRadius * (0.48 + 0.52 * math.sin(math.pi * t)),
+      );
+    }
 
-    final angleRad = params.angleDeg.clamp(-30.0, 30.0) * (math.pi / 180.0);
-    final dirX = math.cos(angleRad);
+    final angleRad = effectiveAngleDeg * (math.pi / 180.0);
+    final dirX = params.turningBackward
+        ? -math.cos(angleRad)
+        : math.cos(angleRad);
     final dirY = math.sin(angleRad);
 
     final c1 = pageW * dirX;
@@ -221,7 +350,17 @@ abstract final class PageCurlShared {
     final projMin = math.min(math.min(0.0, c1), math.min(c2, c3));
     final projMax = math.max(math.max(0.0, c1), math.max(c2, c3));
 
-    final endProj = projMin - pageW * 0.10;
+    final double endProj;
+    if (params.twoPageSpread) {
+      // Bound spine point is (0, pageH/2) for forward turns (right leaf) and
+      // (pageW, pageH/2) for backward turns (left leaf). Placing originProj at
+      // spineProj - (pi/2)*R at t=1 aligns xy.x exactly onto the opposite page.
+      final spineProj =
+          (params.turningBackward ? pageW * dirX : 0.0) + (pageH * 0.5) * dirY;
+      endProj = spineProj - 0.5 * math.pi * effectiveRadius;
+    } else {
+      endProj = projMin - pageW * 0.10;
+    }
     final originProj = projMax + (endProj - projMax) * t;
 
     final midProj = (pageW * 0.5) * dirX + (pageH * 0.5) * dirY;
@@ -230,20 +369,43 @@ abstract final class PageCurlShared {
     final curlOriginY = pageH * 0.5 + shift * dirY;
     final maxCurlS = math.max(0.0, projMax - originProj);
 
+    // Express the turning cylinder's origin in the static opposite page's local
+    // coordinate system so flap drop shadows remain continuous across the spine.
+    final staticCurlOriginX = params.turningBackward
+        ? (curlOriginX - pageW)
+        : (curlOriginX + pageW);
+
+    final versoColor = vm.Vector4(
+      versoPaperColor.x +
+          (frontPaperColor.x - versoPaperColor.x) * landingBlend,
+      versoPaperColor.y +
+          (frontPaperColor.y - versoPaperColor.y) * landingBlend,
+      versoPaperColor.z +
+          (frontPaperColor.z - versoPaperColor.z) * landingBlend,
+      1.0,
+    );
+
     var camCenterX = logicalSize.width * 0.5;
     var camCenterY = logicalSize.height * 0.5;
     if (params.zoom > 1.05) {
-      final ridgeLocalX = (curlOriginX + effectiveRadius * dirX).clamp(
-        pageW * 0.12,
-        pageW * 0.88,
-      );
-      final ridgeLocalY = (curlOriginY + effectiveRadius * dirY).clamp(
-        pageH * 0.15,
-        pageH * 0.85,
-      );
       final blend = ((params.zoom - 1.0) / 1.5).clamp(0.0, 1.0);
-      final targetX = pageOffsetX + ridgeLocalX;
-      final targetY = pageOffsetY + ridgeLocalY;
+      final double targetX;
+      final double targetY;
+      if (isCurling) {
+        final ridgeLocalX = (curlOriginX + effectiveRadius * dirX).clamp(
+          pageW * 0.10,
+          pageW * 0.90,
+        );
+        final ridgeLocalY = (curlOriginY + effectiveRadius * dirY).clamp(
+          pageH * 0.15,
+          pageH * 0.85,
+        );
+        targetX = turnPageOffsetX + ridgeLocalX;
+        targetY = pageOffsetY + ridgeLocalY;
+      } else {
+        targetX = logicalSize.width * 0.5;
+        targetY = logicalSize.height * 0.5;
+      }
       camCenterX =
           camCenterX + (targetX - camCenterX) * blend + params.zoomPan.dx;
       camCenterY =
@@ -260,14 +422,20 @@ abstract final class PageCurlShared {
       camCenterY: camCenterY,
       curlOriginX: curlOriginX,
       curlOriginY: curlOriginY,
+      staticCurlOriginX: staticCurlOriginX,
       dirX: dirX,
       dirY: dirY,
       effectiveRadius: effectiveRadius,
       maxCurlS: maxCurlS,
-      pageOffsetX: pageOffsetX,
+      turnPageOffsetX: turnPageOffsetX,
+      staticPageOffsetX: staticPageOffsetX,
       pageOffsetY: pageOffsetY,
       pageW: pageW,
       pageH: pageH,
+      turnSpineOnRight: turnSpineOnRight,
+      staticSpineOnRight: staticSpineOnRight,
+      landingBlend: landingBlend,
+      versoPaperColor: versoColor,
       opticalBoost: params.opticalStemBoost ? 1.0 : 0.0,
       isCurling: isCurling,
     );
@@ -282,6 +450,11 @@ abstract final class PageCurlShared {
     required double layerMode,
     required vm.Vector4 inkColor,
     required vm.Vector4 paperColor,
+    double? pageOffsetXOverride,
+    double? curlOriginXOverride,
+    double? spineOnRightOverride,
+    double? landingBlendOverride,
+    double? maxCurlSOverride,
   }) {
     _writeVec4(
       data,
@@ -302,7 +475,7 @@ abstract final class PageCurlShared {
     _writeVec4(
       data,
       off.curlGeom,
-      geom.curlOriginX,
+      curlOriginXOverride ?? geom.curlOriginX,
       geom.curlOriginY,
       geom.dirX,
       geom.dirY,
@@ -313,12 +486,12 @@ abstract final class PageCurlShared {
       geom.effectiveRadius,
       curlActive,
       layerMode,
-      geom.maxCurlS,
+      maxCurlSOverride ?? geom.maxCurlS,
     );
     _writeVec4(
       data,
       off.pageRect,
-      geom.pageOffsetX,
+      pageOffsetXOverride ?? geom.turnPageOffsetX,
       geom.pageOffsetY,
       geom.pageW,
       geom.pageH,
@@ -338,6 +511,14 @@ abstract final class PageCurlShared {
       paperColor.y,
       paperColor.z,
       geom.opticalBoost,
+    );
+    _writeVec4(
+      data,
+      off.spreadParams,
+      spineOnRightOverride ?? geom.turnSpineOnRight,
+      landingBlendOverride ?? geom.landingBlend,
+      0.0,
+      0.0,
     );
   }
 

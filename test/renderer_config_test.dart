@@ -250,9 +250,7 @@ void main() {
     final engine = HbFontEngine.fromFile('assets/fonts/EBGaramond.ttf');
     addTearDown(engine.dispose);
 
-    final doc = GutenbergLoader.loadFromFile(
-      'assets/corpus/maltese_falcon_excerpt.html',
-    );
+    final doc = GutenbergLoader.loadFromFile(GutenbergLoader.bundledAssetPath);
     final book = PageLayouter.paginate(doc, engine, maxPages: 1);
     final atlas = SlugBaker().bake(engine, book.uniqueGlyphIds);
 

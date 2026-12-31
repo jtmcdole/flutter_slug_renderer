@@ -603,6 +603,10 @@ final class PageCurlRenderer {
 
   void _encodeCurlingLayers(FrameGeometry geom, PageCurlParams params) {
     final gl = _gl;
+    final frontIdx = params.frontPageIndex;
+    final backIdx = params.backPageIndex;
+    final versoIdx = params.versoPageIndex;
+    final staticIdx = params.staticPageIndex;
 
     // Layer 3 (Topmost): Overturned Back/Verso Flap (stencil bit 0x01)
     GpuTimeline.run('gpu_text.encodeLayer3', () {
@@ -613,7 +617,7 @@ final class PageCurlRenderer {
         inkColor: params.showVersoText
             ? PageCurlShared.inkDark
             : PageCurlShared.inkBleedThrough,
-        paperColor: PageCurlShared.versoPaperColor,
+        paperColor: geom.versoPaperColor,
       );
       gl.stencilFunc(
         web.WebGL2RenderingContext.ALWAYS,
@@ -630,25 +634,26 @@ final class PageCurlRenderer {
 
       _setSlugStencilTest(PageCurlShared.stencilMaskL3);
       if (params.showVersoText) {
-        final versoIdx = params.versoPageIndex ?? params.frontPageIndex;
-        if (versoIdx >= 0 && versoIdx < book.pages.length) {
+        if (versoIdx != null && versoIdx >= 0 && versoIdx < book.pages.length) {
           final versoMesh = _getOrBuildCurledMesh(
             versoIdx,
             mirrorHorizontally: true,
           );
           _drawSlugMesh(versoMesh);
         }
-      } else if (params.frontPageIndex < book.pages.length) {
+      } else if (frontIdx != null &&
+          frontIdx >= 0 &&
+          frontIdx < book.pages.length) {
         final bleedMesh = _getOrBuildCurledMesh(
-          params.frontPageIndex,
+          frontIdx,
           mirrorHorizontally: false,
         );
         _drawSlugMesh(bleedMesh);
       }
     });
 
-    // Layer 2 (Middle): Foreground Front Face of Page N (stencil bit 0x02)
-    if (params.frontPageIndex < book.pages.length) {
+    // Layer 2 (Middle): Foreground Front Face of Turning Leaf (stencil bit 0x02)
+    if (frontIdx != null && frontIdx >= 0 && frontIdx < book.pages.length) {
       GpuTimeline.run('gpu_text.encodeLayer2', () {
         _uploadUniforms(
           geom: geom,
@@ -656,6 +661,7 @@ final class PageCurlRenderer {
           layerMode: 1.0,
           inkColor: PageCurlShared.inkDark,
           paperColor: PageCurlShared.frontPaperColor,
+          landingBlendOverride: 0.0,
         );
         gl.stencilFunc(
           web.WebGL2RenderingContext.EQUAL,
@@ -672,15 +678,15 @@ final class PageCurlRenderer {
 
         _setSlugStencilTest(PageCurlShared.stencilMaskL2);
         final frontMesh = _getOrBuildCurledMesh(
-          params.frontPageIndex,
+          frontIdx,
           mirrorHorizontally: false,
         );
         _drawSlugMesh(frontMesh);
       });
     }
 
-    // Layer 1 (Bottom): Revealed Background Page N+1 (flat 1x1 quads, bit 0x04)
-    if (params.backPageIndex < book.pages.length) {
+    // Layer 1 (Under Turning Side): Revealed Background Page (flat 1x1, bit 0x04)
+    if (backIdx != null && backIdx >= 0 && backIdx < book.pages.length) {
       GpuTimeline.run('gpu_text.encodeLayer1', () {
         _uploadUniforms(
           geom: geom,
@@ -688,6 +694,7 @@ final class PageCurlRenderer {
           layerMode: 0.0,
           inkColor: PageCurlShared.inkDark,
           paperColor: PageCurlShared.frontPaperColor,
+          landingBlendOverride: 0.0,
         );
         gl.stencilFunc(
           web.WebGL2RenderingContext.EQUAL,
@@ -703,40 +710,122 @@ final class PageCurlRenderer {
         _drawPaper(_flatPaperVao, _flatPaperIndexCount);
 
         _setSlugStencilTest(PageCurlShared.stencilMaskL1);
-        final backMesh = _getOrBuildFlatMesh(params.backPageIndex);
+        final backMesh = _getOrBuildFlatMesh(backIdx);
         _drawSlugMesh(backMesh);
+      });
+    }
+
+    // Layer 0 (Opposite Spread Side): Static Page Underneath Landing Flap (bit 0x08)
+    if (params.twoPageSpread &&
+        staticIdx != null &&
+        staticIdx >= 0 &&
+        staticIdx < book.pages.length) {
+      GpuTimeline.run('gpu_text.encodeLayer0', () {
+        _uploadUniforms(
+          geom: geom,
+          curlActive: 0.0,
+          layerMode: 1.0,
+          inkColor: PageCurlShared.inkDark,
+          paperColor: PageCurlShared.frontPaperColor,
+          pageOffsetXOverride: geom.staticPageOffsetX,
+          curlOriginXOverride: geom.staticCurlOriginX,
+          spineOnRightOverride: geom.staticSpineOnRight,
+          landingBlendOverride: 0.0,
+        );
+        gl.stencilFunc(
+          web.WebGL2RenderingContext.EQUAL,
+          PageCurlShared.stencilMaskL0,
+          PageCurlShared.stencilMaskL3 |
+              PageCurlShared.stencilMaskL2 |
+              PageCurlShared.stencilMaskL1,
+        );
+        gl.stencilMask(PageCurlShared.stencilMaskL0);
+        gl.stencilOp(
+          web.WebGL2RenderingContext.KEEP,
+          web.WebGL2RenderingContext.KEEP,
+          web.WebGL2RenderingContext.REPLACE,
+        );
+        _drawPaper(_flatPaperVao, _flatPaperIndexCount);
+
+        _setSlugStencilTest(PageCurlShared.stencilMaskL0);
+        final staticMesh = _getOrBuildFlatMesh(staticIdx);
+        _drawSlugMesh(staticMesh);
       });
     }
   }
 
   void _encodeFlatLayer(FrameGeometry geom, PageCurlParams params) {
-    if (params.frontPageIndex >= book.pages.length) return;
     final gl = _gl;
-    GpuTimeline.run('gpu_text.encodeLayer2Flat', () {
-      _uploadUniforms(
-        geom: geom,
-        curlActive: 0.0,
-        layerMode: 1.0,
-        inkColor: PageCurlShared.inkDark,
-        paperColor: PageCurlShared.frontPaperColor,
-      );
-      gl.stencilFunc(
-        web.WebGL2RenderingContext.EQUAL,
-        PageCurlShared.stencilMaskL2,
-        PageCurlShared.stencilMaskL3,
-      );
-      gl.stencilMask(PageCurlShared.stencilMaskL2);
-      gl.stencilOp(
-        web.WebGL2RenderingContext.KEEP,
-        web.WebGL2RenderingContext.KEEP,
-        web.WebGL2RenderingContext.REPLACE,
-      );
-      _drawPaper(_flatPaperVao, _flatPaperIndexCount);
+    final frontIdx = params.frontPageIndex;
+    final staticIdx = params.staticPageIndex;
 
-      _setSlugStencilTest(PageCurlShared.stencilMaskL2);
-      final frontMesh = _getOrBuildFlatMesh(params.frontPageIndex);
-      _drawSlugMesh(frontMesh);
-    });
+    if (frontIdx != null && frontIdx >= 0 && frontIdx < book.pages.length) {
+      GpuTimeline.run('gpu_text.encodeLayer2Flat', () {
+        _uploadUniforms(
+          geom: geom,
+          curlActive: 0.0,
+          layerMode: 1.0,
+          inkColor: PageCurlShared.inkDark,
+          paperColor: PageCurlShared.frontPaperColor,
+          landingBlendOverride: 0.0,
+          maxCurlSOverride: 0.0,
+        );
+        gl.stencilFunc(
+          web.WebGL2RenderingContext.EQUAL,
+          PageCurlShared.stencilMaskL2,
+          PageCurlShared.stencilMaskL3,
+        );
+        gl.stencilMask(PageCurlShared.stencilMaskL2);
+        gl.stencilOp(
+          web.WebGL2RenderingContext.KEEP,
+          web.WebGL2RenderingContext.KEEP,
+          web.WebGL2RenderingContext.REPLACE,
+        );
+        _drawPaper(_flatPaperVao, _flatPaperIndexCount);
+
+        _setSlugStencilTest(PageCurlShared.stencilMaskL2);
+        final frontMesh = _getOrBuildFlatMesh(frontIdx);
+        _drawSlugMesh(frontMesh);
+      });
+    }
+
+    if (params.twoPageSpread &&
+        staticIdx != null &&
+        staticIdx >= 0 &&
+        staticIdx < book.pages.length) {
+      GpuTimeline.run('gpu_text.encodeLayer0Flat', () {
+        _uploadUniforms(
+          geom: geom,
+          curlActive: 0.0,
+          layerMode: 1.0,
+          inkColor: PageCurlShared.inkDark,
+          paperColor: PageCurlShared.frontPaperColor,
+          pageOffsetXOverride: geom.staticPageOffsetX,
+          curlOriginXOverride: geom.staticCurlOriginX,
+          spineOnRightOverride: geom.staticSpineOnRight,
+          landingBlendOverride: 0.0,
+          maxCurlSOverride: 0.0,
+        );
+        gl.stencilFunc(
+          web.WebGL2RenderingContext.EQUAL,
+          PageCurlShared.stencilMaskL0,
+          PageCurlShared.stencilMaskL3 |
+              PageCurlShared.stencilMaskL2 |
+              PageCurlShared.stencilMaskL1,
+        );
+        gl.stencilMask(PageCurlShared.stencilMaskL0);
+        gl.stencilOp(
+          web.WebGL2RenderingContext.KEEP,
+          web.WebGL2RenderingContext.KEEP,
+          web.WebGL2RenderingContext.REPLACE,
+        );
+        _drawPaper(_flatPaperVao, _flatPaperIndexCount);
+
+        _setSlugStencilTest(PageCurlShared.stencilMaskL0);
+        final staticMesh = _getOrBuildFlatMesh(staticIdx);
+        _drawSlugMesh(staticMesh);
+      });
+    }
   }
 
   void _setSlugStencilTest(int refMask) {
@@ -756,6 +845,11 @@ final class PageCurlRenderer {
     required double layerMode,
     required vm.Vector4 inkColor,
     required vm.Vector4 paperColor,
+    double? pageOffsetXOverride,
+    double? curlOriginXOverride,
+    double? spineOnRightOverride,
+    double? landingBlendOverride,
+    double? maxCurlSOverride,
   }) {
     PageCurlShared.packFrameUniforms(
       data: _uniformByteData,
@@ -765,6 +859,11 @@ final class PageCurlRenderer {
       layerMode: layerMode,
       inkColor: inkColor,
       paperColor: paperColor,
+      pageOffsetXOverride: pageOffsetXOverride,
+      curlOriginXOverride: curlOriginXOverride,
+      spineOnRightOverride: spineOnRightOverride,
+      landingBlendOverride: landingBlendOverride,
+      maxCurlSOverride: maxCurlSOverride,
     );
     final gl = _gl;
     gl.bindBuffer(web.WebGL2RenderingContext.UNIFORM_BUFFER, _ubo);
@@ -808,14 +907,29 @@ final class PageCurlRenderer {
     );
   }
 
+  void _deleteWebGlMesh(_WebGlPageMesh mesh) {
+    if (_isContextUnavailable) return;
+    final gl = _gl;
+    if (mesh.vao != null) gl.deleteVertexArray(mesh.vao);
+    if (mesh.vertexBuffer != null) gl.deleteBuffer(mesh.vertexBuffer);
+    if (mesh.indexBuffer != null) gl.deleteBuffer(mesh.indexBuffer);
+  }
+
   _WebGlPageMesh _getOrBuildFlatMesh(int pageIndex) {
-    final cached = _flatNormalMeshes[pageIndex];
-    if (cached != null) return cached;
+    final cached = _flatNormalMeshes.remove(pageIndex);
+    if (cached != null) {
+      _flatNormalMeshes[pageIndex] = cached;
+      return cached;
+    }
     final built = _buildAndUploadPageMesh(
       pageIndex,
       mirrorHorizontally: false,
       horizontalSubdivisions: PageGlyphMesh.flatSubdivisions,
     );
+    if (_flatNormalMeshes.length >= PageCurlShared.maxCachedPageMeshes) {
+      final evicted = _flatNormalMeshes.remove(_flatNormalMeshes.keys.first);
+      if (evicted != null) _deleteWebGlMesh(evicted);
+    }
     _flatNormalMeshes[pageIndex] = built;
     return built;
   }
@@ -825,13 +939,20 @@ final class PageCurlRenderer {
     required bool mirrorHorizontally,
   }) {
     final cache = mirrorHorizontally ? _versoMeshes : _curledNormalMeshes;
-    final cached = cache[pageIndex];
-    if (cached != null) return cached;
+    final cached = cache.remove(pageIndex);
+    if (cached != null) {
+      cache[pageIndex] = cached;
+      return cached;
+    }
     final built = _buildAndUploadPageMesh(
       pageIndex,
       mirrorHorizontally: mirrorHorizontally,
       horizontalSubdivisions: PageGlyphMesh.stripSubdivisions,
     );
+    if (cache.length >= PageCurlShared.maxCachedPageMeshes) {
+      final evicted = cache.remove(cache.keys.first);
+      if (evicted != null) _deleteWebGlMesh(evicted);
+    }
     cache[pageIndex] = built;
     return built;
   }

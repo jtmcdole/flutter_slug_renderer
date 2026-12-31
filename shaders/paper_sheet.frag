@@ -63,12 +63,13 @@ void main() {
   float light = computePaperLighting(v_pagePos, v_normal, layerMode);
 
   // Subtle matte-satin ridge lift strictly on the curved outer cylinder crest
-  // of Layer 3 (zero on the inner shadow pocket or flat regions).
+  // of Layer 3 (fades out as the page settles flat in 2-up spread mode).
   float ridgeSheen = 0.0;
+  float landingBlend = clamp(u_frame.u_spreadParams.y, 0.0, 1.0);
   if (curlActive > 0.5 && layerMode > 1.5 && v_curlS < PI * R) {
     float theta = clamp(v_curlS / R, 0.5 * PI, PI);
     float crest = sin((theta - 0.5 * PI) * 2.0); // peaks gently mid-roll, 0 at ends
-    ridgeSheen = max(crest, 0.0) * 0.022;
+    ridgeSheen = max(crest, 0.0) * 0.022 * (1.0 - landingBlend);
   }
 
   // Crisp subtle paper border vignette (1.5px edge bevel).

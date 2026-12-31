@@ -11,6 +11,7 @@ uniform FrameUniforms {
   vec4 u_pageRect;        // (pageOffsetX, pageOffsetY, pageWidth, pageHeight)
   vec4 u_inkColor;        // (r, g, b, a)
   vec4 u_paperColor;      // (r, g, b, opticalBoost)
+  vec4 u_spreadParams;    // (spineOnRight, landingBlend, 0.0, 0.0)
 } u_frame;
 
 struct CurlSample {
@@ -188,7 +189,7 @@ float computeCurlShadow(vec2 pagePos, float layerMode) {
     float flapShade = 0.16 * flapStrength * flapMask;
     float baseShadow = 1.0 - (creaseShade + flapShade);
 
-    if (s <= 0.0) {
+    if (s <= 0.0 || u_frame.u_curlParams.y < 0.5) {
       return baseShadow;
     }
 
@@ -198,10 +199,13 @@ float computeCurlShadow(vec2 pagePos, float layerMode) {
   }
 
   // Layer 3: Overturned verso flap (s > pi*R/2).
-  // Gently darker along the outer cylinder roll, settling to a soft shaded matte flap.
+  // Gently darker along the outer cylinder roll, settling smoothly to full
+  // flat illumination as landingBlend -> 1 in 2-up spread mode.
   float piR = PI * R;
-  float rollT = clamp((s - 0.5 * piR) / (0.5 * piR), 0.0, 1.0);
-  return mix(0.76, 0.92, rollT * (2.0 - rollT));
+  float rollT = clamp((s - 0.5 * piR) / max(0.5 * piR, 1e-4), 0.0, 1.0);
+  float rollShadow = mix(0.76, 0.92, rollT * (2.0 - rollT));
+  float landingBlend = clamp(u_frame.u_spreadParams.y, 0.0, 1.0);
+  return mix(rollShadow, 1.0, landingBlend);
 }
 
 // Computes matte book-paper lighting (overhead reading lamp + spine AO + curl shadow).
@@ -218,13 +222,19 @@ float computePaperLighting(vec2 pagePos, vec3 normal, float layerMode) {
   float ndotl = clamp(dot(N, lightDir), 0.0, 1.0);
   float diffuse = 0.74 + 0.26 * ndotl;
 
-  // Subtle book-spine gutter shading along the left edge (x near 0).
+  // Book-spine gutter shading along the bound edge (left edge for right-hand
+  // pages, right edge for left-hand pages).
   float pageW = max(u_frame.u_pageRect.z, 1.0);
-  float spineT = clamp(pagePos.x / (pageW * 0.09), 0.0, 1.0);
+  float spineDist = (u_frame.u_spreadParams.x > 0.5)
+      ? (pageW - pagePos.x)
+      : pagePos.x;
+  float spineT = clamp(spineDist / (pageW * 0.09), 0.0, 1.0);
   float spineAO = mix(0.86, 1.0, spineT * spineT * (3.0 - 2.0 * spineT));
 
-  // Layer 3 verso side sits slightly warmer/dimmer than the lit front sheet.
-  float versoFactor = (layerMode > 1.5) ? 0.94 : 1.0;
+  // Layer 3 verso side sits slightly warmer/dimmer mid-turn, easing to 1.0
+  // as it settles flat onto the opposite half of a 2-up spread.
+  float landingBlend = clamp(u_frame.u_spreadParams.y, 0.0, 1.0);
+  float versoFactor = (layerMode > 1.5) ? mix(0.94, 1.0, landingBlend) : 1.0;
   float shadow = computeCurlShadow(pagePos, layerMode);
 
   return diffuse * spineAO * versoFactor * shadow;

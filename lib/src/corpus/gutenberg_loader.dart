@@ -44,8 +44,7 @@ final class GutenbergLoader {
 
   static const String gutenbergUrl =
       'https://www.gutenberg.org/cache/epub/77600/pg77600-images.html';
-  static const String bundledAssetPath =
-      'assets/corpus/maltese_falcon_excerpt.html';
+  static const String bundledAssetPath = 'assets/corpus/maltese_falcon.html';
 
   static final RegExp _blockPattern = RegExp(
     r'<div\s+class="h1"[^>]*>([\s\S]*?)</div>|'
@@ -59,10 +58,10 @@ final class GutenbergLoader {
   static final RegExp _numericEntityPattern = RegExp(r'&#(\d+);');
   static final RegExp _hexEntityPattern = RegExp(r'&#x([0-9a-fA-F]+);');
 
-  /// Loads the bundled offline Chapters 1-4 excerpt from Flutter assets.
+  /// Loads the bundled full novel (Chapters 1-20) from Flutter assets.
   static Future<BookDocument> loadBundledAsset() async {
     final html = await rootBundle.loadString(bundledAssetPath);
-    return parseHtml(html, sourceLabel: 'Bundled Excerpt (Ch. 1-4)');
+    return parseHtml(html, sourceLabel: 'Bundled Full Book (Ch. 1-20)');
   }
 
   /// Synchronously loads and parses an HTML file from disk (for unit tests).
@@ -119,10 +118,13 @@ final class GutenbergLoader {
       startIdx = 0;
     }
 
-    // Trim Gutenberg footer boilerplate.
-    var endIdx = html.indexOf('id="pg-footer"');
+    // Trim Gutenberg transcriber notes & footer boilerplate.
+    var endIdx = html.indexOf('TRANSCRIBER NOTES', startIdx);
     if (endIdx < 0 || endIdx <= startIdx) {
-      endIdx = html.indexOf('THE FULL PROJECT GUTENBERG');
+      endIdx = html.indexOf('id="pg-footer"', startIdx);
+    }
+    if (endIdx < 0 || endIdx <= startIdx) {
+      endIdx = html.indexOf('THE FULL PROJECT GUTENBERG', startIdx);
     }
     if (endIdx < 0 || endIdx <= startIdx) {
       endIdx = html.length;
@@ -156,12 +158,20 @@ final class GutenbergLoader {
         }
       } else if (pBodyRaw != null) {
         final attrs = pAttrs ?? '';
-        // Skip empty / structural line breaks or Gutenberg boilerplate lines.
-        if (attrs.contains('class="line"')) {
-          continue;
-        }
         final cleaned = _cleanText(pBodyRaw);
         if (cleaned.isEmpty) continue;
+        // Skip structural spacer lines, but keep the final "THE END" colophon.
+        if (attrs.contains('class="line"')) {
+          if (cleaned == 'THE END') {
+            blocks.add(
+              const BookBlock(
+                kind: BookBlockKind.chapterNumber,
+                text: 'THE END',
+              ),
+            );
+          }
+          continue;
+        }
         final isNoIndent = attrs.contains('noindent');
         blocks.add(
           BookBlock(

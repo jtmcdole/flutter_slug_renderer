@@ -4,7 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show ValueListenable, kIsWeb;
 import 'package:flutter/physics.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart' show LogicalKeyboardKey, rootBundle;
 import 'package:material_ui/material_ui.dart';
 
 import 'src/benchmark/benchmark_harness.dart';
@@ -76,8 +76,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   final ValueNotifier<PageCurlParams> _curlNotifier = ValueNotifier(
     const PageCurlParams(
       frontPageIndex: 0,
-      backPageIndex: 1,
+      backPageIndex: 2,
       versoPageIndex: 1,
+      twoPageSpread: true,
       progress: 0.28,
       angleDeg: 12.0,
       baseRadius: 58.0,
@@ -94,7 +95,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   bool _loading = true;
   bool _loadingLiveCorpus = false;
 
+  bool _twoPageSpread = true;
   int _currentPage = 0;
+  int _spreadIndex = 0;
   double _curlProgress = 0.28;
   double _curlAngleDeg = 12.0;
   double _curlRadius = 58.0;
@@ -105,8 +108,10 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   bool _showHud = true;
   bool _panLensMode = false;
 
-  // Turn-direction state when pulling backward from the left margin.
-  bool _pullingPreviousPage = false;
+  // Bidirectional drag state: false = right-to-left forward, true = left-to-right backward.
+  bool _turningBackward = false;
+  bool _dragDirectionLocked = false;
+  double _dragAccumDx = 0.0;
 
   // Last known viewport geometry for pre-sweep swapchain warm-up.
   Size _lastViewportSize = const Size(1280, 720);
@@ -174,12 +179,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       const layoutConfig = PageLayoutConfig();
       final book = GpuTimeline.run(
         'gpu_text.paginate',
-        () => PageLayouter.paginate(
-          doc,
-          engine,
-          config: layoutConfig,
-          maxPages: 32,
-        ),
+        () => PageLayouter.paginate(doc, engine, config: layoutConfig),
       );
 
       final bakeSw = Stopwatch()..start();
@@ -194,9 +194,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       final renderer = await PageCurlRenderer.create(atlas: atlas, book: book);
       newRenderer = renderer;
 
-      // Pre-build the first 6 pages so multi-page curl sweeps avoid mid-sweep
-      // mesh build stalls, and record average per-page build time.
-      final prebuildCount = math.min(6, book.pages.length);
+      // Pre-build the opening 10 pages (Spreads 0..4) so interactive turns and
+      // 600-frame sweeps avoid mid-turn mesh build stalls.
+      final prebuildCount = math.min(10, book.pages.length);
       final prebuildMs = renderer.prebuildPages(
         List<int>.generate(prebuildCount, (i) => i),
       );
@@ -225,7 +225,9 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       _renderer = renderer;
       newRenderer = null;
       _currentPage = 0;
-      _pullingPreviousPage = false;
+      _spreadIndex = 0;
+      _turningBackward = false;
+      _dragDirectionLocked = false;
       _curlNotifier.value = _buildCurlParamsFor(renderer);
 
       setState(() {
@@ -276,6 +278,82 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     });
   }
 
+  bool _canTurnForward(int pageCount) {
+    if (pageCount <= 1) return false;
+    return _twoPageSpread
+        ? _spreadIndex < PageCurlShared.maxSpreadIndex(pageCount)
+        : _currentPage + 1 < pageCount;
+  }
+
+  bool _canTurnBackward(int pageCount) {
+    if (pageCount <= 1) return false;
+    return _twoPageSpread ? _spreadIndex > 0 : _currentPage > 0;
+  }
+
+  void _triggerAnimatedTurn({required bool backward}) {
+    if (_loading ||
+        _loadingLiveCorpus ||
+        (_benchmarkHarness?.isRunning ?? false)) {
+      return;
+    }
+    final pageCount = _renderer?.book.pages.length ?? 0;
+    if (backward ? !_canTurnBackward(pageCount) : !_canTurnForward(pageCount)) {
+      return;
+    }
+    _settleController.stop();
+    _turningBackward = backward;
+    _dragDirectionLocked = false;
+    _curlProgress = 0.01;
+    _curlAngleDeg = 10.0;
+    _pushCurlParams();
+    _animateSettleTo(1.0, completesTurn: true, velocity: 2.2);
+  }
+
+  void _stepPageImmediate({required bool backward}) {
+    final pageCount = _renderer?.book.pages.length ?? 0;
+    if (backward ? !_canTurnBackward(pageCount) : !_canTurnForward(pageCount)) {
+      return;
+    }
+    _settleController.stop();
+    setState(() {
+      if (_twoPageSpread) {
+        final maxSpread = PageCurlShared.maxSpreadIndex(pageCount);
+        _spreadIndex = (_spreadIndex + (backward ? -1 : 1)).clamp(0, maxSpread);
+      } else {
+        _currentPage = (_currentPage + (backward ? -1 : 1)).clamp(
+          0,
+          math.max(0, pageCount - 1),
+        );
+      }
+      _turningBackward = false;
+      _dragDirectionLocked = false;
+      _curlProgress = 0.0;
+    });
+    _pushCurlParams();
+  }
+
+  void _setTwoPageSpread(bool twoUp) {
+    if (_twoPageSpread == twoUp) return;
+    final pageCount = _renderer?.book.pages.length ?? 0;
+    _settleController.stop();
+    setState(() {
+      _twoPageSpread = twoUp;
+      if (twoUp) {
+        _spreadIndex = PageCurlShared.spreadForPage(_currentPage, pageCount);
+      } else {
+        final (left, right) = PageCurlShared.spreadPages(
+          _spreadIndex,
+          pageCount,
+        );
+        _currentPage = left ?? right ?? 0;
+      }
+      _turningBackward = false;
+      _dragDirectionLocked = false;
+      _curlProgress = 0.0;
+    });
+    _pushCurlParams();
+  }
+
   void _onSettleTick() {
     if (!mounted) return;
     final val = _settleController.value.clamp(0.0, 1.0);
@@ -286,18 +364,27 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
         _settleController.velocity.abs() < 0.05) {
       _settleController.stop();
       final prevPage = _currentPage;
+      final prevSpread = _spreadIndex;
       if (_settleCompletesTurn) {
         final pageCount = _renderer?.book.pages.length ?? 1;
-        if (_pullingPreviousPage) {
-          _currentPage = math.max(0, _currentPage - 1);
-        } else if (_currentPage + 1 < pageCount) {
-          _currentPage++;
+        if (_twoPageSpread) {
+          final maxSpread = PageCurlShared.maxSpreadIndex(pageCount);
+          _spreadIndex = (_spreadIndex + (_turningBackward ? -1 : 1)).clamp(
+            0,
+            maxSpread,
+          );
+        } else {
+          _currentPage = (_currentPage + (_turningBackward ? -1 : 1)).clamp(
+            0,
+            math.max(0, pageCount - 1),
+          );
         }
       }
-      _pullingPreviousPage = false;
+      _turningBackward = false;
+      _dragDirectionLocked = false;
       _curlProgress = 0.0;
       _pushCurlParams();
-      if (_currentPage != prevPage) {
+      if (_currentPage != prevPage || _spreadIndex != prevSpread) {
         setState(() {});
       }
     }
@@ -329,14 +416,10 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       return;
     }
 
-    final local = details.localPosition;
-    if (local.dx < viewportSize.width * 0.22 && _currentPage > 0) {
-      _pullingPreviousPage = true;
-      _curlProgress = 0.96;
-      _pushCurlParams();
-    } else {
-      _pullingPreviousPage = false;
-    }
+    _dragAccumDx = 0.0;
+    // Continue an active partial curl (e.g. from the Curl t slider); otherwise
+    // lock forward/backward direction on the first horizontal movement.
+    _dragDirectionLocked = _curlProgress > 0.02;
   }
 
   void _onDragUpdate(DragUpdateDetails details, Size viewportSize) {
@@ -348,52 +431,86 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       return;
     }
 
-    final local = details.localPosition;
-    final normX = (local.dx / math.max(viewportSize.width, 1.0)).clamp(
-      0.0,
-      1.0,
-    );
-    final normY = (local.dy / math.max(viewportSize.height, 1.0)).clamp(
-      0.0,
-      1.0,
-    );
+    final pageCount = _renderer?.book.pages.length ?? 0;
+    final dx = details.delta.dx;
 
-    final dragDeltaProgress =
-        -details.delta.dx / math.max(viewportSize.width * 0.62, 160.0);
-    final nextProgress = (_curlProgress + dragDeltaProgress).clamp(0.0, 1.0);
+    if (!_dragDirectionLocked) {
+      _dragAccumDx += dx;
+      if (_dragAccumDx.abs() < 2.0) return;
+      if (_dragAccumDx < 0.0) {
+        if (!_canTurnForward(pageCount)) return;
+        _turningBackward = false;
+      } else {
+        if (!_canTurnBackward(pageCount)) return;
+        _turningBackward = true;
+      }
+      _dragDirectionLocked = true;
+    }
+
+    final dragSpan = math.max(
+      viewportSize.width * (_twoPageSpread ? 0.52 : 0.58),
+      160.0,
+    );
+    final deltaProgress = _turningBackward ? (dx / dragSpan) : (-dx / dragSpan);
+    final rawNext = _curlProgress + deltaProgress;
+
+    if (rawNext < 0.0) {
+      final canFlip = _turningBackward
+          ? _canTurnForward(pageCount)
+          : _canTurnBackward(pageCount);
+      if (canFlip) {
+        _turningBackward = !_turningBackward;
+        _curlProgress = (-rawNext).clamp(0.0, 1.0);
+      } else {
+        _curlProgress = 0.0;
+      }
+    } else {
+      _curlProgress = rawNext.clamp(0.0, 1.0);
+    }
+
+    final normY =
+        (details.localPosition.dy / math.max(viewportSize.height, 1.0)).clamp(
+          0.0,
+          1.0,
+        );
     final targetAngle = ((normY - 0.5) * 44.0).clamp(-25.0, 25.0);
-
-    _curlProgress = _pullingPreviousPage
-        ? (1.0 - normX * 1.15).clamp(0.0, 1.0)
-        : nextProgress;
     _curlAngleDeg = _curlAngleDeg * 0.8 + targetAngle * 0.2;
     _pushCurlParams();
+  }
+
+  void _onDragCancel() {
+    if (_benchmarkHarness?.isRunning ?? false) return;
+    if (_zoom > 1.05 && _panLensMode) return;
+    if (!_dragDirectionLocked) return;
+    _dragDirectionLocked = false;
+    _animateSettleTo(0.0, completesTurn: false);
   }
 
   void _onDragEnd(DragEndDetails details, Size viewportSize) {
     if (_benchmarkHarness?.isRunning ?? false) return;
     if (_zoom > 1.05 && _panLensMode) return;
+    if (!_dragDirectionLocked) return;
 
+    final pageCount = _renderer?.book.pages.length ?? 0;
     final vx = details.velocity.pixelsPerSecond.dx;
-    final pageCount = _renderer?.book.pages.length ?? 1;
+    final dragSpan = math.max(
+      viewportSize.width * (_twoPageSpread ? 0.52 : 0.58),
+      160.0,
+    );
+    final signedVx = _turningBackward ? vx : -vx;
+    final velocityInT = (signedVx / dragSpan).clamp(-6.0, 6.0);
+    final canComplete = _turningBackward
+        ? _canTurnBackward(pageCount)
+        : _canTurnForward(pageCount);
+    final completeTurn =
+        canComplete &&
+        (signedVx > 280.0 || (_curlProgress > 0.34 && signedVx > -260.0));
 
-    if (_pullingPreviousPage) {
-      final completeBack = _curlProgress < 0.62 || vx > 320.0;
-      _animateSettleTo(
-        completeBack ? 0.0 : 1.0,
-        completesTurn: completeBack,
-        velocity: (-vx / math.max(viewportSize.width, 1.0)).clamp(-6.0, 6.0),
-      );
-    } else {
-      final canAdvance = _currentPage + 1 < pageCount;
-      final completeForward =
-          canAdvance && (_curlProgress > 0.36 || vx < -320.0);
-      _animateSettleTo(
-        completeForward ? 1.0 : 0.0,
-        completesTurn: completeForward,
-        velocity: (-vx / math.max(viewportSize.width, 1.0)).clamp(-6.0, 6.0),
-      );
-    }
+    _animateSettleTo(
+      completeTurn ? 1.0 : 0.0,
+      completesTurn: completeTurn,
+      velocity: velocityInT,
+    );
   }
 
   void _toggleBenchmark() {
@@ -411,10 +528,21 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     final renderer = _renderer;
     if (renderer == null) return;
     final pageCount = renderer.book.pages.length;
-    final pagesToSweep = math.min(4, math.max(1, pageCount - 1));
+    final maxTurns = _twoPageSpread
+        ? PageCurlShared.maxSpreadIndex(pageCount)
+        : math.max(0, pageCount - 1);
+    final pagesToSweep = math.min(4, math.max(1, maxTurns));
 
     _settleController.stop();
-    _pullingPreviousPage = false;
+    _turningBackward = false;
+    _dragDirectionLocked = false;
+
+    // Pre-build every page touched during the sweep so timed frames never stall
+    // on lazy vertex buffer uploads.
+    final neededPages = _twoPageSpread
+        ? math.min(pageCount, pagesToSweep * 2 + 2)
+        : math.min(pageCount, pagesToSweep + 2);
+    renderer.prebuildPages(List<int>.generate(neededPages, (i) => i));
 
     // Prime every slot of the bounded color ring at full viewport dimensions so
     // lazy GLES TexImage2DInitialization finishes before timed sweep starts.
@@ -434,7 +562,12 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       gpuTracker: _gpuTracker,
       onStep: (pageOffset, progress, angleDeg, frameIdx) {
         if (!mounted) return;
-        _currentPage = pageOffset % math.max(1, pageCount - 1);
+        if (_twoPageSpread) {
+          _spreadIndex = pageOffset % math.max(1, maxTurns);
+        } else {
+          _currentPage = pageOffset % math.max(1, pageCount - 1);
+        }
+        _turningBackward = false;
         _curlProgress = progress;
         _curlAngleDeg = angleDeg;
         _pushCurlParams();
@@ -467,24 +600,84 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
   }
 
   PageCurlParams _buildCurlParamsFor(PageCurlRenderer renderer) {
-    final lastIdx = math.max(0, renderer.book.pages.length - 1);
-
-    final int frontIdx;
-    final int backIdx;
-    if (_pullingPreviousPage && _currentPage > 0) {
-      frontIdx = _currentPage - 1;
-      backIdx = _currentPage;
-    } else {
-      frontIdx = _currentPage.clamp(0, lastIdx);
-      backIdx = math.min(frontIdx + 1, lastIdx);
+    final pageCount = renderer.book.pages.length;
+    if (pageCount == 0) {
+      return const PageCurlParams(frontPageIndex: null, backPageIndex: null);
     }
 
-    final versoIdx = (frontIdx + 1).clamp(0, lastIdx);
+    if (_twoPageSpread) {
+      final maxSpread = PageCurlShared.maxSpreadIndex(pageCount);
+      final k = _spreadIndex.clamp(0, maxSpread);
+      final (leftK, rightK) = PageCurlShared.spreadPages(k, pageCount);
 
+      if (_turningBackward && k > 0) {
+        final (leftPrev, rightPrev) = PageCurlShared.spreadPages(
+          k - 1,
+          pageCount,
+        );
+        return PageCurlParams(
+          frontPageIndex: leftK,
+          backPageIndex: leftPrev,
+          versoPageIndex: rightPrev,
+          staticPageIndex: rightK,
+          twoPageSpread: true,
+          turningBackward: true,
+          progress: _curlProgress,
+          angleDeg: _curlAngleDeg,
+          baseRadius: _curlRadius,
+          zoom: _zoom,
+          zoomPan: _zoomPan,
+          showVersoText: _showVersoText,
+          opticalStemBoost: _opticalStemBoost,
+        );
+      }
+
+      final (leftNext, rightNext) = (k < maxSpread)
+          ? PageCurlShared.spreadPages(k + 1, pageCount)
+          : (null, null);
+      return PageCurlParams(
+        frontPageIndex: rightK,
+        backPageIndex: rightNext,
+        versoPageIndex: leftNext,
+        staticPageIndex: leftK,
+        twoPageSpread: true,
+        turningBackward: false,
+        progress: _curlProgress,
+        angleDeg: _curlAngleDeg,
+        baseRadius: _curlRadius,
+        zoom: _zoom,
+        zoomPan: _zoomPan,
+        showVersoText: _showVersoText,
+        opticalStemBoost: _opticalStemBoost,
+      );
+    }
+
+    final lastIdx = pageCount - 1;
+    final cur = _currentPage.clamp(0, lastIdx);
+    if (_turningBackward && cur > 0) {
+      return PageCurlParams(
+        frontPageIndex: cur,
+        backPageIndex: cur - 1,
+        versoPageIndex: cur - 1,
+        twoPageSpread: false,
+        turningBackward: true,
+        progress: _curlProgress,
+        angleDeg: _curlAngleDeg,
+        baseRadius: _curlRadius,
+        zoom: _zoom,
+        zoomPan: _zoomPan,
+        showVersoText: _showVersoText,
+        opticalStemBoost: _opticalStemBoost,
+      );
+    }
+
+    final nextIdx = (cur + 1 < pageCount) ? (cur + 1) : null;
     return PageCurlParams(
-      frontPageIndex: frontIdx,
-      backPageIndex: backIdx,
-      versoPageIndex: versoIdx,
+      frontPageIndex: cur,
+      backPageIndex: nextIdx,
+      versoPageIndex: nextIdx,
+      twoPageSpread: false,
+      turningBackward: false,
       progress: _curlProgress,
       angleDeg: _curlAngleDeg,
       baseRadius: _curlRadius,
@@ -495,41 +688,66 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
     );
   }
 
+  String _formatPageIndicator(int pageCount) {
+    if (pageCount <= 0) return 'Page —';
+    if (!_twoPageSpread) {
+      return 'Page ${_currentPage + 1} / $pageCount';
+    }
+    final (left, right) = PageCurlShared.spreadPages(_spreadIndex, pageCount);
+    if (left != null && right != null) {
+      return 'Pages ${left + 1}–${right + 1} / $pageCount';
+    }
+    final single = right ?? left ?? 0;
+    return 'Page ${single + 1} / $pageCount';
+  }
+
   @override
   Widget build(BuildContext context) {
     final renderer = _renderer;
     final pageCount = renderer?.book.pages.length ?? 0;
     final benchmarkRunning = _benchmarkHarness?.isRunning ?? false;
 
-    return Scaffold(
-      body: SafeArea(
-        child: Column(
-          children: [
-            _buildTopBar(pageCount, benchmarkRunning),
-            Expanded(
-              child: Stack(
-                children: [
-                  Positioned.fill(child: _buildViewport(renderer)),
-                  if (_showHud && _coldStats != null)
-                    Positioned(
-                      top: 12,
-                      right: 12,
-                      child: _BenchmarkHudPanel(
-                        stats: _coldStats!,
-                        result: _benchmarkResult,
-                        sourceLabel: _document?.sourceLabel ?? '',
-                        gpuAdapterLabel:
-                            renderer?.gpuRendererName ?? widget.gpuAdapterLabel,
-                        benchmarkRunning: benchmarkRunning,
-                        benchmarkStepListenable: _benchmarkStepNotifier,
-                        fbSizeListenable: _fbSizeNotifier,
-                      ),
-                    ),
-                ],
-              ),
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+            _triggerAnimatedTurn(backward: false),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+            _triggerAnimatedTurn(backward: true),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          body: SafeArea(
+            child: Column(
+              children: [
+                _buildTopBar(pageCount, benchmarkRunning),
+                Expanded(
+                  child: Stack(
+                    children: [
+                      Positioned.fill(child: _buildViewport(renderer)),
+                      if (_showHud && _coldStats != null)
+                        Positioned(
+                          top: 12,
+                          right: 12,
+                          child: _BenchmarkHudPanel(
+                            stats: _coldStats!,
+                            result: _benchmarkResult,
+                            sourceLabel: _document?.sourceLabel ?? '',
+                            gpuAdapterLabel:
+                                renderer?.gpuRendererName ??
+                                widget.gpuAdapterLabel,
+                            benchmarkRunning: benchmarkRunning,
+                            benchmarkStepListenable: _benchmarkStepNotifier,
+                            fbSizeListenable: _fbSizeNotifier,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                _buildControlDock(pageCount, benchmarkRunning),
+              ],
             ),
-            _buildControlDock(pageCount, benchmarkRunning),
-          ],
+          ),
         ),
       ),
     );
@@ -563,6 +781,11 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
             style: TextStyle(fontSize: 12, color: Color(0xFF9C9082)),
           ),
           const SizedBox(width: 8),
+          _SpreadModeButtonGroup(
+            twoPageSpread: _twoPageSpread,
+            enabled: !benchmarkRunning,
+            onSelected: _setTwoPageSpread,
+          ),
           _ZoomButtonGroup(
             zoom: _zoom,
             onSelected: (z) {
@@ -676,6 +899,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
           onPanStart: (d) => _onDragStart(d, size),
           onPanUpdate: (d) => _onDragUpdate(d, size),
           onPanEnd: (d) => _onDragEnd(d, size),
+          onPanCancel: _onDragCancel,
           child: RepaintBoundary(
             child: CustomPaint(
               size: size,
@@ -730,35 +954,23 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
       child: Row(
         children: [
           IconButton(
-            tooltip: 'Previous Page',
-            onPressed: (!benchmarkRunning && _currentPage > 0)
-                ? () {
-                    setState(() {
-                      _currentPage--;
-                      _curlProgress = 0.0;
-                    });
-                    _pushCurlParams();
-                  }
+            tooltip: _twoPageSpread ? 'Previous Spread' : 'Previous Page',
+            onPressed: (!benchmarkRunning && _canTurnBackward(pageCount))
+                ? () => _stepPageImmediate(backward: true)
                 : null,
             icon: const Icon(Icons.chevron_left),
           ),
           Text(
-            pageCount > 0 ? 'Page ${_currentPage + 1} / $pageCount' : 'Page —',
+            _formatPageIndicator(pageCount),
             style: const TextStyle(
               fontFeatures: [FontFeature.tabularFigures()],
               fontSize: 13,
             ),
           ),
           IconButton(
-            tooltip: 'Next Page',
-            onPressed: (!benchmarkRunning && _currentPage + 1 < pageCount)
-                ? () {
-                    setState(() {
-                      _currentPage++;
-                      _curlProgress = 0.0;
-                    });
-                    _pushCurlParams();
-                  }
+            tooltip: _twoPageSpread ? 'Next Spread' : 'Next Page',
+            onPressed: (!benchmarkRunning && _canTurnForward(pageCount))
+                ? () => _stepPageImmediate(backward: false)
                 : null,
             icon: const Icon(Icons.chevron_right),
           ),
@@ -775,7 +987,12 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
                   ? null
                   : (v) {
                       _settleController.stop();
-                      _pullingPreviousPage = false;
+                      if (!_canTurnForward(pageCount) &&
+                          _canTurnBackward(pageCount)) {
+                        _turningBackward = true;
+                      } else if (!_canTurnBackward(pageCount)) {
+                        _turningBackward = false;
+                      }
                       _curlProgress = v;
                       _pushCurlParams();
                     },
@@ -876,6 +1093,35 @@ final class _GpuPageCurlPainter extends CustomPainter {
     return oldDelegate.renderer != renderer ||
         oldDelegate.devicePixelRatio != devicePixelRatio ||
         oldDelegate.paramsListenable != paramsListenable;
+  }
+}
+
+final class _SpreadModeButtonGroup extends StatelessWidget {
+  const _SpreadModeButtonGroup({
+    required this.twoPageSpread,
+    required this.enabled,
+    required this.onSelected,
+  });
+
+  final bool twoPageSpread;
+  final bool enabled;
+  final ValueChanged<bool> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return SegmentedButton<bool>(
+      showSelectedIcon: false,
+      style: SegmentedButton.styleFrom(
+        visualDensity: VisualDensity.compact,
+        textStyle: const TextStyle(fontSize: 12),
+      ),
+      segments: const [
+        ButtonSegment(value: false, label: Text('1-Up')),
+        ButtonSegment(value: true, label: Text('2-Up')),
+      ],
+      selected: {twoPageSpread},
+      onSelectionChanged: enabled ? (s) => onSelected(s.first) : null,
+    );
   }
 }
 
