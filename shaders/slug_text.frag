@@ -89,6 +89,12 @@ float calcCoverage(float xcov, float ycov, float xwgt, float ywgt) {
 }
 
 void main() {
+  // Compute exact anisotropic screen-space pixel density at top level before
+  // any conditional discard or branch so quad derivatives stay well-defined
+  // across GLES/ANGLE/D3D11, Metal, and Vulkan.
+  vec2 emsPerPixel = max(fwidth(v_emCoord), vec2(1e-5));
+  vec2 pixelsPerEm = 1.0 / emsPerPixel;
+
   float R = max(u_frame.u_curlParams.x, 1.0);
   float curlActive = u_frame.u_curlParams.y;
   float layerMode = u_frame.u_curlParams.z;
@@ -105,10 +111,6 @@ void main() {
       }
     }
   }
-
-  // Exact anisotropic screen-space pixel density along em-space axes.
-  vec2 emsPerPixel = max(fwidth(v_emCoord), vec2(1e-5));
-  vec2 pixelsPerEm = 1.0 / emsPerPixel;
 
   int bandCount = max(int(round(v_bandMeta.z)), 1);
   ivec2 glyphLoc = ivec2(int(round(v_bandMeta.x)), int(round(v_bandMeta.y)));
@@ -196,22 +198,23 @@ void main() {
   vec4 ink = u_frame.u_inkColor;
 
   // Skip optical boost and lighting/shadow ALU on transparent exterior pixels
-  // (~65% of glyph bounding-box area). Premultiplied vec4(0.0) is a blend no-op.
+  // (~65% of glyph bounding-box area). Use if/else rather than early return so
+  // SPIRV-Cross does not wrap main() (and fwidth) in a do { ... } while(false)
+  // loop, which breaks quad derivatives on ANGLE/D3D11.
   if (cov <= 0.001 || ink.a <= 0.001) {
     frag_color = vec4(0.0);
-    return;
+  } else {
+    // Optional subtle optical stem boost for crisp dark-on-light serif printing.
+    if (u_frame.u_paperColor.w > 0.5) {
+      cov = mix(cov, sqrt(cov), 0.22);
+    }
+
+    float light = computePaperLighting(v_pagePos, v_normal, layerMode);
+    vec3 litInk = ink.rgb * mix(0.65, 1.0, light);
+
+    float alpha = ink.a * cov;
+
+    // Premultiplied alpha output for Flutter ui.Image compositing.
+    frag_color = vec4(litInk * alpha, alpha);
   }
-
-  // Optional subtle optical stem boost for crisp dark-on-light serif printing.
-  if (u_frame.u_paperColor.w > 0.5) {
-    cov = mix(cov, sqrt(cov), 0.22);
-  }
-
-  float light = computePaperLighting(v_pagePos, v_normal, layerMode);
-  vec3 litInk = ink.rgb * mix(0.65, 1.0, light);
-
-  float alpha = ink.a * cov;
-
-  // Premultiplied alpha output for Flutter ui.Image compositing.
-  frag_color = vec4(litInk * alpha, alpha);
 }
