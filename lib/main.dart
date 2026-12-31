@@ -15,13 +15,25 @@ import 'src/gpu/page_curl_renderer.dart';
 import 'src/layout/page_layouter.dart';
 import 'src/slug/slug_baker.dart';
 
-void main() {
+void main(List<String> args) {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const GpuTextApp());
+  runApp(GpuTextApp(gpuAdapterLabel: _parseGpuAdapterArg(args)));
+}
+
+String _parseGpuAdapterArg(List<String> args) {
+  const prefix = '--gpu-adapter=';
+  for (final arg in args.reversed) {
+    if (arg.startsWith(prefix) && arg.length > prefix.length) {
+      return arg.substring(prefix.length);
+    }
+  }
+  return 'default';
 }
 
 final class GpuTextApp extends StatelessWidget {
-  const GpuTextApp({super.key});
+  const GpuTextApp({super.key, this.gpuAdapterLabel = 'default'});
+
+  final String gpuAdapterLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -35,13 +47,15 @@ final class GpuTextApp extends StatelessWidget {
         ),
         scaffoldBackgroundColor: const Color(0xFF1A1714),
       ),
-      home: const BookReaderScreen(),
+      home: BookReaderScreen(gpuAdapterLabel: gpuAdapterLabel),
     );
   }
 }
 
 final class BookReaderScreen extends StatefulWidget {
-  const BookReaderScreen({super.key});
+  const BookReaderScreen({super.key, this.gpuAdapterLabel = 'default'});
+
+  final String gpuAdapterLabel;
 
   @override
   State<BookReaderScreen> createState() => _BookReaderScreenState();
@@ -497,6 +511,7 @@ final class _BookReaderScreenState extends State<BookReaderScreen>
                         stats: _coldStats!,
                         result: _benchmarkResult,
                         sourceLabel: _document?.sourceLabel ?? '',
+                        gpuAdapterLabel: widget.gpuAdapterLabel,
                         benchmarkRunning: benchmarkRunning,
                         benchmarkStepListenable: _benchmarkStepNotifier,
                         fbSizeListenable: _fbSizeNotifier,
@@ -939,6 +954,7 @@ final class _BenchmarkHudPanel extends StatelessWidget {
     required this.stats,
     required this.result,
     required this.sourceLabel,
+    required this.gpuAdapterLabel,
     required this.benchmarkRunning,
     required this.benchmarkStepListenable,
     required this.fbSizeListenable,
@@ -947,6 +963,7 @@ final class _BenchmarkHudPanel extends StatelessWidget {
   final ColdPipelineStats stats;
   final BenchmarkResult? result;
   final String sourceLabel;
+  final String gpuAdapterLabel;
   final bool benchmarkRunning;
   final ValueListenable<int> benchmarkStepListenable;
   final ValueListenable<(int, int)> fbSizeListenable;
@@ -972,7 +989,7 @@ final class _BenchmarkHudPanel extends StatelessWidget {
           final step = benchmarkStepListenable.value;
 
           return Container(
-            width: 304,
+            width: 332,
             padding: const EdgeInsets.all(10),
             decoration: BoxDecoration(
               color: const Color(0xCC12100E),
@@ -995,6 +1012,7 @@ final class _BenchmarkHudPanel extends StatelessWidget {
                 const SizedBox(height: 4),
                 Text(
                   'Corpus   : $sourceLabel\n'
+                  'GPU      : $gpuAdapterLabel\n'
                   'Pages    : ${stats.pageCount} (${stats.totalCharacters} chars)\n'
                   'FB Res   : ${fbW}x$fbH px\n'
                   'Atlas    : ${stats.uniqueGlyphCount} glyphs, ${stats.totalCurves} curves\n'
