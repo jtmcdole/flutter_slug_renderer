@@ -1,5 +1,9 @@
 # gpu_text
 
+MOVED TO https://github.com/jtmcdole/flutter_slug/tree/main/apps/maltese_reader
+
+* flutter_slug is now a package!
+
 A new Flutter project.
 
 ## Getting Started
